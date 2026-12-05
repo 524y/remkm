@@ -322,6 +322,15 @@ class Agent:
         if self.remote and tr is not None:
             tr.handle(ev)
 
+    @staticmethod
+    def warn_no_keyboard() -> None:
+        import glob
+        if glob.glob("/dev/input/event*") and not evdev.list_devices():
+            print("警告: /dev/input/event* を開く権限がありません（input グループが現セッションに未反映）。\n"
+                  "  再ログインするか sg input -c \"... -m remkm.agent\" で起動してください", flush=True)
+        else:
+            print("警告: キーボードが見つかりません。ホットキーで切り替えられません", flush=True)
+
     def send_focus(self, target: int | None = None) -> None:
         if target is None:
             target = P.FOCUS_REMOTE if self.remote else P.FOCUS_LOCAL
@@ -337,6 +346,8 @@ class Agent:
     def run(self) -> int:
         self.ensure_device()
         self.rescan()
+        if not any(kind == "keyboard" for _, kind, _ in self.inputs.values()):
+            self.warn_no_keyboard()
         hk = self.args.hotkey
         print(f"ready. ホットキー: {hk} をダブルタップでリモート/ローカル切替（Ctrl+C で終了）", flush=True)
         next_scan = time.monotonic() + RESCAN_SEC
