@@ -1,0 +1,225 @@
+"""ESP32-S3 remkm デバイスとのシリアル通信。"""
+
+from __future__ import annotations
+
+import glob
+import queue
+import struct
+import threading
+import time
+from dataclasses import dataclass
+
+import serial
+
+from . import protocol as P
+
+DEFAULT_BAUD = 2_000_000
+CH343_ID_GLOB = "/dev/serial/by-id/usb-1a86_*"
+
+
+def find_port() -> str:
+    ports = sorted(glob.glob(CH343_ID_GLOB))
+    if not ports:
+        raise RuntimeError("CH343 のシリアルポートが見つかりません（/dev/serial/by-id/usb-1a86_*）")
+    return ports[0]
+
+
+class DeviceError(Exception):
+    pass
+
+
+@dataclass
+class Status:
+    proto_ver: int
+    usb_mounted: bool
+    leds: int
+    msc_enabled: bool
+    media_owner: int  # 0=local, 1=remote
+    disk_kib: int
+    fw_ver: str
+
+
+class Device:
+    def __init__(self, port: str | None = None, baud: int = DEFAULT_BAUD, on_log=None, on_event=None):
+        self.port_name = port or find_port()
+        ser = serial.Serial()
+        ser.port = self.port_name
+        ser.baudrate = baud
+        ser.timeout = 0.05
+        # 自動リセット回路（EN = RTS & !DTR, IO0 = DTR & !RTS）を動かさないため、
+        # カーネルが open 時に設定する DTR=1, RTS=1 のまま変更しない。
+        # 片方だけ先に下げると一瞬 EN/IO0 が L になりリセットされる。
+        ser.dtr = True
+        ser.rts = True
+        ser.open()
+        self.ser = ser
+        self._seq = 0
+        self._lock = threading.Lock()
+        self._resp: dict[int, queue.Queue] = {}
+        self._reader = P.FrameReader()
+        self.on_log = on_log
+        self.on_event = on_event
+        self.leds = 0
+        self._stop = False
+        self._thread = threading.Thread(target=self._rx_loop, daemon=True)
+        self._thread.start()
+
+    # --- low level -------------------------------------------------------
+    def close(self) -> None:
+        self._stop = True
+        self._thread.join(timeout=1)
+        self.ser.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def _next_seq(self) -> int:
+        with self._lock:
+            self._seq = (self._seq + 1) & 0xFF
+            return self._seq
+
+    def send(self, ftype: int, payload: bytes = b"") -> int:
+        seq = self._next_seq()
+        frame = P.encode_frame(ftype, seq, payload)
+        with self._lock:
+            self.ser.write(frame)
+        return seq
+
+    def request(self, ftype: int, payload: bytes = b"", timeout: float = 2.0) -> bytes:
+        seq = self._next_seq()
+        q: queue.Queue = queue.Queue()
+        self._resp[seq] = q
+        try:
+            with self._lock:
+                self.ser.write(P.encode_frame(ftype, seq, payload))
+            try:
+                data = q.get(timeout=timeout)
+            except queue.Empty:
+                raise DeviceError(f"応答タイムアウト (type=0x{ftype:02x})") from None
+        finally:
+            self._resp.pop(seq, None)
+        status = data[0] if data else 1
+        if status != 0:
+            raise DeviceError(f"status={P.STATUS_NAMES.get(status, status)} (type=0x{ftype:02x})")
+        return data[1:]
+
+    def _rx_loop(self) -> None:
+        while not self._stop:
+            try:
+                chunk = self.ser.read(4096)
+            except (serial.SerialException, OSError):
+                break
+            if not chunk:
+                continue
+            for ftype, seq, payload in self._reader.feed(chunk):
+                if ftype == P.RESP:
+                    q = self._resp.get(seq)
+                    if q:
+                        q.put(payload)
+                elif ftype == P.LOG:
+                    if self.on_log:
+                        self.on_log(payload.decode(errors="replace"))
+                else:
+                    if ftype == P.EVENT_LED and payload:
+                        self.leds = payload[0]
+                    if self.on_event:
+                        self.on_event(ftype, payload)
+
+    # --- input -----------------------------------------------------------
+    def kbd(self, mods: int, keys: list[int]) -> None:
+        k = (list(keys) + [0] * 6)[:6]
+        self.send(P.KBD, bytes([mods & 0xFF, *k]))
+
+    def mouse_rel(self, buttons: int = 0, dx: int = 0, dy: int = 0, wheel: int = 0, pan: int = 0) -> None:
+        clamp = lambda v, lo, hi: max(lo, min(hi, v))
+        self.send(P.MOUSE_REL, struct.pack("<Bhhbb", buttons, clamp(dx, -32767, 32767),
+                                           clamp(dy, -32767, 32767), clamp(wheel, -127, 127), clamp(pan, -127, 127)))
+
+    def mouse_abs(self, buttons: int, x: int, y: int, wheel: int = 0, pan: int = 0) -> None:
+        self.send(P.MOUSE_ABS, struct.pack("<BHHbb", buttons, max(0, min(32767, x)), max(0, min(32767, y)), wheel, pan))
+
+    def consumer(self, usages: list[int]) -> None:
+        u = (list(usages) + [0, 0])[:2]
+        self.send(P.CONSUMER, struct.pack("<HH", *u))
+
+    def system(self, usages: list[int]) -> None:
+        u = (list(usages) + [0, 0])[:2]
+        self.send(P.SYSTEM, bytes(u))
+
+    def release_all(self) -> None:
+        self.request(P.RELEASE_ALL)
+
+    # --- control ---------------------------------------------------------
+    def ping(self) -> Status:
+        d = self.request(P.PING)
+        ver, mounted, leds, msc, owner = d[:5]
+        (kib,) = struct.unpack("<I", d[5:9])
+        return Status(ver, bool(mounted), leds, bool(msc), owner, kib, d[9:].decode(errors="replace"))
+
+    def msc_enable(self, enable: bool) -> None:
+        self.request(P.MSC_ENABLE, bytes([1 if enable else 0]))
+
+    def media(self, remote: bool) -> None:
+        self.request(P.MEDIA, bytes([1 if remote else 0]))
+
+    # --- files (media owner = local のときのみ) -------------------------
+    def fs_list(self) -> list[tuple[str, int]]:
+        d = self.request(P.FS_LIST)
+        out, i = [], 0
+        while i < len(d):
+            size, nlen = struct.unpack("<IB", d[i:i + 5])
+            i += 5
+            out.append((d[i:i + nlen].decode(errors="replace"), size))
+            i += nlen
+        return out
+
+    def fs_read(self, name: str) -> bytes:
+        data = bytearray()
+        while True:
+            chunk = self.request(P.FS_READ, struct.pack("<IH", len(data), 1000) + name.encode())
+            data += chunk
+            if len(chunk) < 1000:
+                return bytes(data)
+
+    def fs_write(self, name: str, data: bytes) -> None:
+        hdr = name.encode() + b"\x00"
+        step = P.MAX_PAYLOAD - 4 - len(hdr)
+        off = 0
+        while True:
+            chunk = data[off:off + step]
+            self.request(P.FS_WRITE, struct.pack("<I", off) + hdr + chunk)
+            off += len(chunk)
+            if off >= len(data):
+                break
+
+    def fs_delete(self, name: str) -> None:
+        self.request(P.FS_DELETE, name.encode())
+
+    def fs_format(self) -> None:
+        self.request(P.FS_FORMAT, timeout=10)
+
+
+def wait_ready(dev: Device, timeout: float = 5.0) -> Status:
+    end = time.time() + timeout
+    while True:
+        try:
+            return dev.ping()
+        except DeviceError:
+            if time.time() > end:
+                raise
+
+
+def reset_device(port: str | None = None) -> None:
+    """EN を一瞬 L にして ESP32 をリセットする（RTS=1 のまま DTR を 0 にする）。"""
+    ser = serial.Serial()
+    ser.port = port or find_port()
+    ser.dtr = True
+    ser.rts = True
+    ser.open()
+    ser.dtr = False
+    time.sleep(0.1)
+    ser.dtr = True
+    ser.close()

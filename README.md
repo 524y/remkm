@@ -1,2 +1,77 @@
-# remkm
-ESP32-S3 を USB キーボード・マウス・ストレージにして、Linux デスクトップからリモート PC を操作する
+# remkm — ESP32-S3 で作る KVM の「KM」
+
+ローカル PC（Linux）のキーボード・マウスで、ESP32-S3 を USB 接続したリモート PC を操作する。
+ESP32-S3 はリモート PC からは普通の USB キーボード／マウス／マルチメディアキー／USB ストレージに見える（ドライバ不要・BIOS 可）。
+
+```
+[ローカル PC] --COM(CH343, 2Mbps)--> [ESP32-S3] --ネイティブ USB--> [リモート PC]
+  host/remkm (Python)                firmware (ESP-IDF)               HID KBD(Boot) / Mouse / Abs / MSC
+```
+
+## 構成
+
+| パス | 内容 |
+|---|---|
+| `docs/protocol.md` | シリアルプロトコル仕様 |
+| `firmware/` | ESP-IDF v6.1 ファームウェア（esp_tinyusb） |
+| `host/remkm/agent.py` | 手元アプリ（入力の横取り・転送・ホットキー切替） |
+| `host/remkm/cli.py` | 確認用 CLI（ping / 文字入力 / ストレージ操作 等） |
+| `host/tests/` | 単体テスト（pytest）と実機 E2E テスト |
+
+## ファームウェア
+
+```sh
+. ~/esp/esp-idf/export.sh
+cd firmware
+idf.py build
+idf.py -p /dev/serial/by-id/usb-1a86_USB_Single_Serial_*-if00 -b 921600 flash
+```
+
+書き込み前に手元アプリ（remkm.agent / cli）を終了しておくこと（COM ポートが競合して書き込みモードで止まる）。
+
+## 手元アプリ
+
+```sh
+python3 -m venv .venv && .venv/bin/pip install -r host/requirements.txt -r host/requirements-dev.txt
+cd host
+../.venv/bin/python -m remkm.agent           # input グループ反映前は: sg input -c "..."
+```
+
+- **右 Ctrl をダブルタップ**でリモート ⇔ ローカル切替（`--hotkey scrolllock` 等で変更可）
+- リモート中はキーボード・マウス・タッチパッドを独占（ローカルには入力されない）
+- アプリ終了・ESP32 切断時は自動でローカルに戻り、リモート側のキーも全解放
+- タッチパッド: 1 本指移動、2 本指スクロール（`--no-natural-scroll` で従来方向）、押し込みクリック（2 本指で右クリック）。タップクリックは未対応
+- TrackPoint: 中ボタン＋移動でスクロール、動かさずに離すと中クリック（`--stick-scroll-units` で速さ、`--no-button-scroll` で無効）
+- マルチメディアキー（音量・ミュート・再生/停止・曲送り・明るさ 等）は HID Consumer Control として送る。
+  明るさキーの Video Bus もリモート中は独占する。電源/スリープキーを持つデバイス（ThinkPad Extra Buttons 等）は対象外
+- マイクミュート / 表示切替キーは HID に OS 共通のキーが無いため `--remote-os` で送り方を選ぶ:
+  `native`（既定: HID System Control 0xA9 / 0xB5 のまま。Linux で動作確認済み）、`windows`（Win+Alt+K / Win+P）、`linux`（F20 / Super+P）
+
+## ストレージ（コピペ代わりのファイル受け渡し）
+
+PSRAM 上の 4 MiB RAM ディスク（電源断で消える）。リモート PC と ESP32 のどちらか一方だけが使える。
+
+```sh
+python -m remkm.cli media local      # ESP32 側で使う（リモートからは「メディアなし」）
+python -m remkm.cli put app.log      # ローカル → ディスク
+python -m remkm.cli media remote     # リモート PC に USB ドライブとして提示
+# リモートで「取り出し」すると自動で local に戻る
+python -m remkm.cli get from_remote.log
+python -m remkm.cli msc off|on       # ストレージ機能自体の ON/OFF（USB 再接続、PID が変わる）
+```
+
+## テスト
+
+```sh
+cd host && ../.venv/bin/python -m pytest -q tests/test_*.py
+# 実機（ネイティブ USB もこの PC に接続した状態）
+sg input -c ".venv/bin/python -I host/tests/e2e.py"
+```
+
+## 注意
+
+- ボードの USB-OTG パッドはショートしないこと（2 台の PC の VBUS が逆流する）
+- CH343 のポートは DTR=1, RTS=1 のまま開く（変えると ESP32 がリセットされる）。`python -m remkm.cli reset` でリセット
+- keyd 使用時は `/etc/keyd/*.conf` の `[ids]` に `-303a:4a10` `-303a:4a11` を入れて ESP32 を除外する
+- Linux の `udisksctl power-off` は USB ポートごと切るので、リモート側では unmount / eject を使う
+- VID/PID（303A:4A10 / 4A11）は試作用の仮値

@@ -1,0 +1,100 @@
+"""remkm 確認用 CLI。
+
+例:
+  python -m remkm.cli ping
+  python -m remkm.cli type "hello"
+  python -m remkm.cli move 100 50
+  python -m remkm.cli abs 16384 16384
+  python -m remkm.cli media local|remote
+  python -m remkm.cli ls | put FILE [NAME] | get NAME [OUT] | rm NAME | format
+  python -m remkm.cli msc on|off
+  python -m remkm.cli log         # デバイスのログを表示し続ける
+  python -m remkm.cli reset       # ESP32 をリセット（DTR パルス）
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import time
+
+from .device import Device
+from . import keymap
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="remkm")
+    ap.add_argument("--port")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("ping")
+    p = sub.add_parser("type"); p.add_argument("text")
+    p = sub.add_parser("move"); p.add_argument("dx", type=int); p.add_argument("dy", type=int)
+    p = sub.add_parser("abs"); p.add_argument("x", type=int); p.add_argument("y", type=int)
+    p = sub.add_parser("click"); p.add_argument("button", type=int, nargs="?", default=1)
+    p = sub.add_parser("media"); p.add_argument("owner", choices=["local", "remote"])
+    sub.add_parser("ls")
+    p = sub.add_parser("put"); p.add_argument("file"); p.add_argument("name", nargs="?")
+    p = sub.add_parser("get"); p.add_argument("name"); p.add_argument("out", nargs="?")
+    p = sub.add_parser("rm"); p.add_argument("name")
+    sub.add_parser("format")
+    p = sub.add_parser("msc"); p.add_argument("state", choices=["on", "off"])
+    sub.add_parser("log")
+    sub.add_parser("reset")
+    a = ap.parse_args(argv)
+
+    if a.cmd == "reset":
+        from .device import reset_device
+        reset_device(a.port)
+        return 0
+
+    owner_name = {0: "local", 1: "remote"}
+    with Device(a.port, on_log=lambda s: print(f"[dev] {s}", file=sys.stderr)) as dev:
+        if a.cmd == "ping":
+            s = dev.ping()
+            print(f"fw={s.fw_ver} proto={s.proto_ver} usb_mounted={s.usb_mounted} leds=0x{s.leds:02x} "
+                  f"msc={s.msc_enabled} media={owner_name.get(s.media_owner)} disk={s.disk_kib}KiB")
+        elif a.cmd == "type":
+            for mods, key in keymap.text_to_strokes(a.text):
+                dev.kbd(mods, [key]); time.sleep(0.008)
+                dev.kbd(0, []); time.sleep(0.008)
+        elif a.cmd == "move":
+            dev.mouse_rel(0, a.dx, a.dy)
+        elif a.cmd == "abs":
+            dev.mouse_abs(0, a.x, a.y)
+        elif a.cmd == "click":
+            b = 1 << (a.button - 1)
+            dev.mouse_rel(b); time.sleep(0.03); dev.mouse_rel(0)
+        elif a.cmd == "media":
+            dev.media(a.owner == "remote")
+        elif a.cmd == "ls":
+            for name, size in dev.fs_list():
+                print(f"{size:>10}  {name}")
+        elif a.cmd == "put":
+            with open(a.file, "rb") as f:
+                dev.fs_write(a.name or os.path.basename(a.file), f.read())
+        elif a.cmd == "get":
+            data = dev.fs_read(a.name)
+            if a.out:
+                with open(a.out, "wb") as f:
+                    f.write(data)
+            else:
+                sys.stdout.buffer.write(data)
+        elif a.cmd == "rm":
+            dev.fs_delete(a.name)
+        elif a.cmd == "format":
+            dev.fs_format()
+        elif a.cmd == "msc":
+            dev.msc_enable(a.state == "on")
+        elif a.cmd == "log":
+            try:
+                while True:
+                    time.sleep(1)
+            except KeyboardInterrupt:
+                pass
+        time.sleep(0.05)  # 入力系フレームの送信完了待ち
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,91 @@
+# remkm シリアルプロトコル v1
+
+ローカル PC ⇔ ESP32-S3（UART0 / CH343 経由）の通信仕様。言語非依存。
+
+## 物理層
+
+- UART 8N1、既定 **2,000,000 bps**、フロー制御なし
+- ホストは **DTR=1, RTS=1 のまま変更しない**こと（Linux の open 時の状態）。自動リセット回路は
+  EN = RTS∧¬DTR、IO0 = DTR∧¬RTS なので、片方だけ変えるとリセット／ダウンロードモードに入る
+- 起動直後に ROM / ブートローダのテキストが流れるが、フレーミングと CRC で捨てられる
+
+## フレーミング
+
+```
+0x00 COBS( body ) 0x00
+body = type:u8  seq:u8  payload[0..1024]  crc16:u16le
+```
+
+- COBS でエンコードし、区切りは 0x00。送信側はフレームの**前後**に 0x00 を付ける（直前のゴミと分離するため。空フレームは無視）
+- CRC: CRC-16/CCITT-FALSE（poly 0x1021, init 0xFFFF, refin/refout=false, xorout 0）を `type..payload` に対して計算
+- CRC 不一致・長さ異常のフレームは黙って捨てる
+- 整数はすべてリトルエンディアン
+- `seq`: ホストが付ける番号。応答（RESP）は同じ seq を返す。入力系メッセージ（KBD/MOUSE）は応答なし
+
+## ホスト → デバイス
+
+| type | 名前 | payload | 応答 |
+|---|---|---|---|
+| 0x01 | KBD | mods:u8, keys:u8[6]（HID usage, 0=なし） | なし |
+| 0x02 | MOUSE_REL | buttons:u8, dx:i16, dy:i16, wheel:i8, pan:i8 | なし |
+| 0x03 | MOUSE_ABS | buttons:u8, x:u16, y:u16, wheel:i8, pan:i8（x,y は 0..32767） | なし |
+| 0x04 | RELEASE_ALL | なし | RESP |
+| 0x05 | PING | なし | RESP + status |
+| 0x07 | SYSTEM | usage1:u8, usage2:u8（HID Generic Desktop の System Control。0xA0..0xB7 のみ有効: 0xA9 マイクミュート, 0xB5 表示切替。0=なし） | なし |
+| 0x06 | CONSUMER | usage1:u16, usage2:u16（HID Consumer Page 0x0C。0=なし。押下中の状態を送る） | なし |
+| 0x10 | MSC_ENABLE | enable:u8（0/1）。NVS に保存し USB を再列挙する | RESP |
+| 0x11 | MEDIA | owner:u8（0=local: リモートには「メディアなし」、1=remote: リモートに提示） | RESP |
+| 0x20 | FS_LIST | なし（ルートのみ） | RESP + entries |
+| 0x21 | FS_READ | offset:u32, maxlen:u16, name:utf8 | RESP + data |
+| 0x22 | FS_WRITE | offset:u32, name:utf8 の後に 0x00、data（offset=0 で新規作成・切り詰め） | RESP |
+| 0x23 | FS_DELETE | name:utf8 | RESP |
+| 0x24 | FS_FORMAT | なし | RESP |
+
+FS_* は media owner = local のときのみ受け付ける（remote 中は `BUSY`）。
+
+## デバイス → ホスト
+
+| type | 名前 | payload |
+|---|---|---|
+| 0x80 | RESP | status:u8, data... |
+| 0x81 | EVENT_LED | leds:u8（bit0 NumLock, bit1 CapsLock, bit2 ScrollLock, bit3 Compose, bit4 Kana） |
+| 0x82 | LOG | utf8 text |
+| 0x83 | EVENT_USB | mounted:u8, suspended:u8 |
+| 0x84 | EVENT_MEDIA | owner:u8（0=local, 1=remote）。リモート側の「取り出し」で local に変わった時なども通知 |
+
+### status コード
+
+| 値 | 意味 |
+|---|---|
+| 0 | OK |
+| 1 | ERR（一般） |
+| 2 | BAD_REQUEST |
+| 3 | BUSY（media owner が違う等） |
+| 4 | NOT_FOUND |
+| 5 | NO_SPACE |
+| 6 | DISABLED（MSC 無効） |
+
+### PING 応答 data
+
+```
+proto_ver:u8  usb_mounted:u8  leds:u8  msc_enabled:u8  media_owner:u8  disk_kib:u32  fw_ver:utf8...
+```
+
+### FS_LIST 応答 data
+
+エントリの繰り返し: `size:u32  name_len:u8  name:utf8`
+
+## 安全機構
+
+- **キープアライブ**: デバイスは最後の有効フレームから 1000 ms 経過すると RELEASE_ALL 相当を実行する。
+  ホストはキーやボタンを押している間、200 ms ごとに最新状態（KBD/MOUSE）か PING を送ること。
+- 接続断・USB 再列挙時も全解放する。
+
+## USB 構成
+
+| モード | VID:PID | インターフェース |
+|---|---|---|
+| KM のみ | 303A:4A10 | HID キーボード（Boot）/ HID 相対マウス（Report ID 1）+ Consumer Control（Report ID 2）+ System Control（Report ID 3）/ HID 絶対ポインタ |
+| KM + ストレージ | 303A:4A11 | 上記 + MSC（PSRAM RAM ディスク） |
+
+PID は試作用の仮値（Espressif VID のテスト用途）。

@@ -1,0 +1,305 @@
+"""実機 E2E テスト（ESP32 のネイティブ USB をこの PC に接続した状態で実行）。
+
+ESP32 が作る入力デバイスを EVIOCGRAB で独占して読み、送った操作と一致するか照合する。
+独占するのでデスクトップには入力されない（keyd 等に掴まれているデバイスはスキップ）。
+
+  sg input -c ".venv/bin/python host/tests/e2e.py"
+"""
+
+from __future__ import annotations
+
+import os
+import select
+import subprocess
+import sys
+import threading
+import time
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+import evdev  # noqa: E402
+from evdev import ecodes as e  # noqa: E402
+
+from remkm import keymap  # noqa: E402
+from remkm.device import Device, DeviceError  # noqa: E402
+
+VID = 0x303A
+results: list[tuple[str, bool, str]] = []
+
+
+def check(name: str, ok: bool, detail: str = "") -> None:
+    results.append((name, ok, detail))
+    print(f"  {'PASS' if ok else 'FAIL'}  {name}  {detail}")
+
+
+def find_inputs() -> dict[str, evdev.InputDevice]:
+    """ESP32 が作る入力デバイスを役割ごとに: keyboard / mouse / abs / consumer"""
+    out = {}
+    for path in evdev.list_devices():
+        d = evdev.InputDevice(path)
+        if d.info.vendor != VID:
+            continue
+        caps = d.capabilities()
+        keys, rels = set(caps.get(e.EV_KEY, [])), set(caps.get(e.EV_REL, []))
+        absc = {c for c, _ in caps.get(e.EV_ABS, [])}
+        if e.KEY_A in keys:
+            out["keyboard"] = d
+        elif e.REL_X in rels:
+            out["mouse"] = d
+        elif e.ABS_X in absc:
+            out["abs"] = d
+        elif e.KEY_VOLUMEUP in keys:
+            out["consumer"] = d
+        elif e.KEY_MICMUTE in keys:
+            out["system"] = d
+    return out
+
+
+def drain(dev: evdev.InputDevice, timeout: float = 0.3) -> list:
+    evs = []
+    end = time.time() + timeout
+    while True:
+        r, _, _ = select.select([dev.fd], [], [], max(0, end - time.time()))
+        if not r:
+            return evs
+        evs += [ev for ev in dev.read() if ev.type != e.EV_SYN and ev.type != e.EV_MSC]
+
+
+class Collector:
+    """evdev のバッファあふれを避けるため、別スレッドで読み続ける。"""
+
+    def __init__(self, dev: evdev.InputDevice):
+        self.dev, self.evs, self._stop = dev, [], False
+        self._t = threading.Thread(target=self._run, daemon=True)
+        self._t.start()
+
+    def _run(self):
+        while not self._stop:
+            if select.select([self.dev.fd], [], [], 0.05)[0]:
+                self.evs += [ev for ev in self.dev.read() if ev.type not in (e.EV_SYN, e.EV_MSC)]
+
+    def stop(self, settle: float = 0.3) -> list:
+        time.sleep(settle)
+        self._stop = True
+        self._t.join()
+        return self.evs
+
+
+def test_keyboard(dev: Device, kbd: evdev.InputDevice | None) -> None:
+    print("[keyboard]")
+    if kbd is None:
+        check("keyboard grab", False, "キーボードを独占できない（keyd の [ids] で 303a:4a10/4a11 を除外してください）")
+        return
+    drain(kbd, 0.1)
+    text = "Hello, remkm! The quick brown fox jumps over the lazy dog. 1234567890"
+    col = Collector(kbd)
+    for mods, key in keymap.text_to_strokes(text):
+        dev.kbd(mods, [key]); time.sleep(0.004)
+        dev.kbd(0, []); time.sleep(0.004)
+    evs = col.stop(0.5)
+    downs = [ev.code for ev in evs if ev.type == e.EV_KEY and ev.value == 1]
+    expected = []
+    for mods, key in keymap.text_to_strokes(text):
+        if mods & keymap.MOD_LSHIFT:
+            expected.append(e.KEY_LEFTSHIFT)
+        expected.append(keymap.HID_TO_EV[key])
+    check("type text", downs == expected, f"{len(downs)}/{len(expected)} key-downs")
+
+    # JIS 固有キー
+    jis = [0x87, 0x88, 0x89, 0x8A, 0x8B]
+    for k in jis:
+        dev.kbd(0, [k]); time.sleep(0.01); dev.kbd(0, []); time.sleep(0.01)
+    downs = [ev.code for ev in drain(kbd, 0.3) if ev.type == e.EV_KEY and ev.value == 1]
+    check("JIS keys", downs == [keymap.HID_TO_EV[k] for k in jis], str([e.KEY[c] for c in downs]))
+
+    # 6 キー同時押し
+    keys = [0x04, 0x05, 0x06, 0x07, 0x08, 0x09]
+    dev.kbd(keymap.MOD_LCTRL, keys); time.sleep(0.05); dev.kbd(0, [])
+    evs = drain(kbd, 0.3)
+    downs = {ev.code for ev in evs if ev.type == e.EV_KEY and ev.value == 1}
+    check("6KRO + modifier", downs == {e.KEY_LEFTCTRL, *[keymap.HID_TO_EV[k] for k in keys]})
+
+    # キープアライブ: 押したまま沈黙 → 1 秒で解放されるか
+    dev.kbd(0, [0x04])
+    t0 = time.time()
+    evs = drain(kbd, 1.8)
+    ups = [ev for ev in evs if ev.type == e.EV_KEY and ev.code == e.KEY_A and ev.value == 0]
+    dt = (ups[0].timestamp() - t0) if ups else None
+    check("keepalive auto-release", bool(ups) and 0.9 < dt < 1.5, f"released after {dt:.2f}s" if dt else "not released")
+
+    # LED（CapsLock）を書き込んで EVENT_LED が返るか
+    leds = []
+    dev.on_event = lambda t, p: leds.append(p[0]) if t == 0x81 else None
+    kbd.set_led(e.LED_CAPSL, 1); time.sleep(0.2)
+    kbd.set_led(e.LED_CAPSL, 0); time.sleep(0.2)
+    dev.on_event = None
+    check("LED report -> EVENT_LED", 0x02 in leds and leds[-1] == 0, str(leds))
+
+
+def test_mouse(dev: Device, mouse: evdev.InputDevice) -> None:
+    print("[mouse rel]")
+    drain(mouse, 0.1)
+    for _ in range(10):
+        dev.mouse_rel(0, 7, -3); time.sleep(0.002)
+    evs = drain(mouse)
+    sx = sum(ev.value for ev in evs if ev.type == e.EV_REL and ev.code == e.REL_X)
+    sy = sum(ev.value for ev in evs if ev.type == e.EV_REL and ev.code == e.REL_Y)
+    check("relative move sum", (sx, sy) == (70, -30), f"({sx},{sy})")
+
+    dev.mouse_rel(0, 1000, 0)
+    evs = drain(mouse)
+    sx = sum(ev.value for ev in evs if ev.type == e.EV_REL and ev.code == e.REL_X)
+    check("large move", sx == 1000, str(sx))
+
+    dev.mouse_rel(0, 0, 0, wheel=-2, pan=3)
+    evs = drain(mouse)
+    w = sum(ev.value for ev in evs if ev.type == e.EV_REL and ev.code == e.REL_WHEEL)
+    h = sum(ev.value for ev in evs if ev.type == e.EV_REL and ev.code == e.REL_HWHEEL)
+    check("wheel / pan", (w, h) == (-2, 3), f"wheel={w} pan={h}")
+
+    dev.mouse_rel(0b001); time.sleep(0.02); dev.mouse_rel(0)
+    dev.mouse_rel(0b100); time.sleep(0.02); dev.mouse_rel(0)
+    evs = drain(mouse)
+    btn = [(ev.code, ev.value) for ev in evs if ev.type == e.EV_KEY]
+    check("buttons", btn == [(e.BTN_LEFT, 1), (e.BTN_LEFT, 0), (e.BTN_MIDDLE, 1), (e.BTN_MIDDLE, 0)], str(btn))
+
+
+def test_abs(dev: Device, absdev: evdev.InputDevice) -> None:
+    print("[mouse abs]")
+    drain(absdev, 0.1)
+    caps = absdev.capabilities().get(e.EV_ABS, [])
+    rng = {code: info.max for code, info in caps}
+    check("abs range", rng.get(e.ABS_X) == 32767 and rng.get(e.ABS_Y) == 32767, str(rng))
+    pos = {}
+    for x, y in [(100, 200), (16384, 16384), (32767, 0)]:
+        dev.mouse_abs(0, x, y)
+        for ev in drain(absdev, 0.15):
+            if ev.type == e.EV_ABS:
+                pos[ev.code] = ev.value
+        check(f"abs ({x},{y})", (pos.get(e.ABS_X), pos.get(e.ABS_Y)) == (x, y), str(pos))
+
+
+def test_consumer(dev: Device, cons: evdev.InputDevice | None) -> None:
+    print("[consumer]")
+    if cons is None:
+        check("consumer device", False, "Consumer Control デバイスが見つからない")
+        return
+    drain(cons, 0.1)
+    col = Collector(cons)
+    for usage in (0xE9, 0xEA, 0xCD, 0xB5):  # vol+, vol-, play/pause, next
+        dev.consumer([usage]); time.sleep(0.02)
+        dev.consumer([]); time.sleep(0.02)
+    dev.consumer([0xE9, 0xE2]); time.sleep(0.02); dev.consumer([])
+    evs = col.stop(0.3)
+    downs = [ev.code for ev in evs if ev.type == e.EV_KEY and ev.value == 1]
+    ups = [ev.code for ev in evs if ev.type == e.EV_KEY and ev.value == 0]
+    exp = [e.KEY_VOLUMEUP, e.KEY_VOLUMEDOWN, e.KEY_PLAYPAUSE, e.KEY_NEXTSONG]
+    check("consumer keys", downs[:4] == exp and set(downs[4:]) == {e.KEY_VOLUMEUP, e.KEY_MUTE} and len(ups) == 6,
+          str([e.KEY[c] for c in downs]))
+
+
+def test_system(dev: Device, sysdev: evdev.InputDevice | None) -> None:
+    print("[system control]")
+    if sysdev is None:
+        check("system control device", False, "System Control デバイスが見つからない")
+        return
+    drain(sysdev, 0.1)
+    col = Collector(sysdev)
+    for usage in (0xA9, 0xB5):
+        dev.system([usage]); time.sleep(0.02)
+        dev.system([]); time.sleep(0.02)
+    dev.system([0x81]); time.sleep(0.02); dev.system([])  # 電源(0x81)はファームウェアが拒否する
+    evs = col.stop(0.3)
+    seq = [(ev.code, ev.value) for ev in evs if ev.type == e.EV_KEY]
+    check("mic mute / display toggle", seq == [(e.KEY_MICMUTE, 1), (e.KEY_MICMUTE, 0),
+                                               (e.KEY_SWITCHVIDEOMODE, 1), (e.KEY_SWITCHVIDEOMODE, 0)], str(seq))
+
+
+def find_block() -> str | None:
+    out = subprocess.run(["lsblk", "-ndo", "NAME,VENDOR,MODEL,TRAN"], capture_output=True, text=True).stdout
+    for line in out.splitlines():
+        if "usb" in line and "TinyUSB" in line:
+            return "/dev/" + line.split()[0]
+    return None
+
+
+def test_storage(dev: Device) -> None:
+    print("[storage]")
+    st = dev.ping()
+    if not st.msc_enabled:
+        check("msc enabled", False, "MSC が無効")
+        return
+    dev.media(False)
+    check("media -> local", dev.ping().media_owner == 0)
+    try:
+        dev.fs_delete("e2e.txt")
+    except DeviceError:
+        pass
+    payload = os.urandom(3000) + "日本語ログ\n".encode()
+    dev.fs_write("e2e.bin", payload)
+    dev.fs_write("e2e.txt", "remote から見えるか\n".encode())
+    names = dict(dev.fs_list())
+    check("write/list", names.get("e2e.bin") == len(payload), str(names))
+    check("read back", dev.fs_read("e2e.bin") == payload)
+    try:
+        dev.fs_read("nope.txt")
+        check("not found", False)
+    except DeviceError as ex:
+        check("not found", "NOT_FOUND" in str(ex), str(ex))
+
+    dev.media(True)
+    check("media -> remote", dev.ping().media_owner == 1)
+    try:
+        dev.fs_list()
+        check("fs busy while remote", False)
+    except DeviceError as ex:
+        check("fs busy while remote", "BUSY" in str(ex))
+
+    blk = find_block()
+    check("block device present", blk is not None, str(blk))
+    if blk:
+        # リモート側（この PC）から生読みし、FAT 上にファイル名があるか
+        time.sleep(1.0)
+        try:
+            with open(blk, "rb") as f:
+                img = f.read(256 * 1024)
+            check("remote sees file (raw)", "E2E".encode() in img or b"e2e" in img)
+        except PermissionError:
+            print("  SKIP  remote raw read (権限なし: disk グループ外)")
+
+
+def main() -> int:
+    inputs = find_inputs()
+    print("inputs:", {k: v.path for k, v in inputs.items()})
+    grabbed = {}
+    for role, d in inputs.items():
+        try:
+            d.grab()
+            grabbed[role] = d
+        except OSError:
+            print(f"  ({role} {d.path} は他プロセスが使用中)")
+    try:
+        with Device() as dev:
+            print("ping:", dev.ping())
+            test_keyboard(dev, grabbed.get("keyboard"))
+            test_consumer(dev, grabbed.get("consumer"))
+            test_system(dev, grabbed.get("system"))
+            if "mouse" in grabbed:
+                test_mouse(dev, grabbed["mouse"])
+            if "abs" in grabbed:
+                test_abs(dev, grabbed["abs"])
+            test_storage(dev)
+            dev.release_all()
+    finally:
+        for d in grabbed.values():
+            try:
+                d.ungrab()
+            except OSError:
+                pass
+    fails = [r for r in results if not r[1]]
+    print(f"\n{len(results) - len(fails)}/{len(results)} passed")
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,307 @@
+"""remkm 手元アプリ（Linux）。
+
+ローカルモード: 入力デバイスを横取りせずに読み、ホットキーだけ監視する。
+リモートモード: キーボード/マウス/タッチパッドを EVIOCGRAB で独占し、ESP32 経由でリモート PC へ送る。
+
+  sg input -c ".venv/bin/python -m remkm.agent"     # input グループ反映前
+  python -m remkm.agent --hotkey rightctrl
+
+ホットキー（既定: 右 Ctrl のダブルタップ）でモード切替。Ctrl+C で終了（独占は自動で解除される）。
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+import evdev
+from evdev import ecodes as e
+
+from . import keymap
+from . import protocol as P
+from .device import Device, DeviceError
+from .translate import (HotkeyDetector, KeyboardState, PointerTranslator, SharedButtons, TouchpadTranslator)
+
+ESP_VID = 0x303A
+KEEPALIVE_SEC = 0.3
+RESCAN_SEC = 2.0
+
+
+def classify(dev: evdev.InputDevice) -> str | None:
+    caps = dev.capabilities()
+    keys = set(caps.get(e.EV_KEY, []))
+    rels = set(caps.get(e.EV_REL, []))
+    abs_codes = {c for c, _ in caps.get(e.EV_ABS, [])}
+    if e.KEY_A in keys and e.KEY_Z in keys:
+        return "keyboard"
+    special = set(keymap.EV_TO_CONSUMER) | {e.KEY_MICMUTE, e.KEY_SWITCHVIDEOMODE}
+    if keys & special and not keys & {e.KEY_POWER, e.KEY_SLEEP}:
+        return "keyboard"  # マルチメディアキーだけのデバイス（Video Bus 等）
+    if e.ABS_MT_POSITION_X in abs_codes and e.BTN_TOUCH in keys and e.BTN_TOOL_FINGER in keys:
+        return "touchpad"
+    if e.REL_X in rels and e.REL_Y in rels:
+        return "mouse"
+    return None
+
+
+def notify(msg: str) -> None:
+    print(msg, flush=True)
+    if shutil.which("notify-send"):
+        subprocess.Popen(["notify-send", "-a", "remkm", "-t", "1500", "remkm", msg],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+class Agent:
+    def __init__(self, args):
+        self.args = args
+        self.dev: Device | None = None
+        self.remote = False
+        self.inputs: dict[str, tuple[evdev.InputDevice, str, object]] = {}  # path -> (dev, kind, translator)
+        self.grabbed: set[str] = set()
+        self.kbd = KeyboardState(combos=keymap.SPECIAL_COMBOS[args.remote_os], system_map=keymap.SYSTEM_USAGE)
+        self.buttons = SharedButtons()
+        self.hotkey = HotkeyDetector(evdev.ecodes.ecodes[f"KEY_{args.hotkey.upper()}"], args.hotkey_window)
+        self.lock = threading.RLock()
+        self.last_sent = 0.0
+        self.stop = False
+
+    # --- device ---------------------------------------------------------
+    def ensure_device(self) -> bool:
+        if self.dev is not None:
+            return True
+        try:
+            self.dev = Device(self.args.port, on_log=lambda s: print(f"[dev] {s}") if self.args.verbose else None,
+                              on_event=self.on_device_event)
+            st = self.dev.ping()
+            print(f"connected: {self.dev.port_name} fw={st.fw_ver} usb_mounted={st.usb_mounted} "
+                  f"msc={st.msc_enabled}", flush=True)
+            return True
+        except Exception as ex:  # noqa: BLE001
+            if self.dev:
+                self.dev.close()
+            self.dev = None
+            print(f"device not available: {ex}", flush=True)
+            return False
+
+    def drop_device(self, why: str) -> None:
+        print(f"device lost: {why}", flush=True)
+        try:
+            if self.dev:
+                self.dev.close()
+        except Exception:  # noqa: BLE001
+            pass
+        self.dev = None
+        if self.remote:
+            self.set_remote(False, reason="デバイス切断")
+
+    def on_device_event(self, ftype: int, payload: bytes) -> None:
+        if ftype == P.EVENT_USB and len(payload) >= 2 and self.args.verbose:
+            print(f"remote usb: mounted={payload[0]} suspended={payload[1]}")
+        elif ftype == P.EVENT_MEDIA and payload:
+            notify("ストレージ: " + ("リモート PC に提示中" if payload[0] else "ローカル側（ESP32）で使用中"))
+
+    def send(self, fn, *a) -> None:
+        if not self.dev:
+            return
+        try:
+            fn(*a)
+            self.last_sent = time.monotonic()
+        except (OSError, DeviceError) as ex:
+            self.drop_device(str(ex))
+
+    # --- input devices --------------------------------------------------
+    def rescan(self) -> None:
+        current = set(evdev.list_devices())
+        for path in list(self.inputs):
+            if path not in current:
+                self.forget(path)
+        for path in current:
+            if path in self.inputs:
+                continue
+            try:
+                d = evdev.InputDevice(path)
+            except OSError:
+                continue
+            if d.info.vendor == ESP_VID or (self.args.only and d.name not in self.args.only):
+                d.close()
+                continue
+            kind = classify(d)
+            if kind is None:
+                d.close()
+                continue
+            if kind == "keyboard":
+                tr = None
+            elif kind == "mouse":
+                stick = e.INPUT_PROP_POINTING_STICK in d.input_props()
+                tr = PointerTranslator(self, self.buttons, button_scroll=stick and not self.args.no_button_scroll,
+                                       scroll_units=self.args.stick_scroll_units)
+            else:
+                ax = dict(d.capabilities()[e.EV_ABS])
+                tr = TouchpadTranslator(self, self.buttons, ax[e.ABS_X].resolution or 40,
+                                        ax[e.ABS_Y].resolution or 40, speed=self.args.touchpad_speed,
+                                        natural=not self.args.no_natural_scroll)
+            self.inputs[path] = (d, kind, tr)
+            extra = " (中ボタン+移動でスクロール)" if getattr(tr, "button_scroll", False) else ""
+            print(f"input: {kind:8} {path} {d.name}{extra}", flush=True)
+            if self.remote:
+                self.grab(path)
+
+    def forget(self, path: str) -> None:
+        d, _, _ = self.inputs.pop(path)
+        self.grabbed.discard(path)
+        try:
+            d.close()
+        except OSError:
+            pass
+
+    def grab(self, path: str) -> None:
+        d = self.inputs[path][0]
+        try:
+            d.grab()
+            self.grabbed.add(path)
+        except OSError:
+            pass  # 他プロセス（keyd 等）が独占中。そちらの仮想デバイス経由で届く
+
+    def ungrab_all(self) -> None:
+        for path in list(self.grabbed):
+            try:
+                self.inputs[path][0].ungrab()
+            except (OSError, KeyError):
+                pass
+        self.grabbed.clear()
+
+    # --- mode -----------------------------------------------------------
+    def set_remote(self, on: bool, reason: str = "") -> None:
+        with self.lock:
+            if on == self.remote:
+                return
+            if on:
+                if not self.ensure_device():
+                    notify("ESP32 に接続できないためリモートに切り替えられません")
+                    return
+                self.kbd.clear()
+                self.buttons.clear()
+                self.remote = True
+                for path in self.inputs:
+                    self.grab(path)
+                notify("▶ リモート PC を操作中" + (f"（{reason}）" if reason else ""))
+            else:
+                self.remote = False
+                self.ungrab_all()
+                self.kbd.clear()
+                self.buttons.clear()
+                if self.dev:
+                    try:
+                        self.dev.release_all()
+                    except (OSError, DeviceError):
+                        pass
+                notify("◀ ローカル PC に戻りました" + (f"（{reason}）" if reason else ""))
+
+    # --- Sink for translators --------------------------------------------
+    def kbd_send(self) -> None:
+        self.send(lambda: self.dev.kbd(self.kbd.report_mods(), self.kbd.report_keys()))
+
+    def mouse_rel(self, buttons=0, dx=0, dy=0, wheel=0, pan=0) -> None:
+        if self.remote:
+            self.send(lambda: self.dev.mouse_rel(buttons, dx, dy, wheel, pan))
+
+    # --- event loop -----------------------------------------------------
+    def handle(self, path: str, ev) -> None:
+        d, kind, tr = self.inputs[path]
+        if kind == "keyboard" and ev.type == e.EV_KEY:
+            toggled = self.hotkey.feed(ev.code, ev.value, ev.timestamp())
+            if self.remote:
+                if self.kbd.apply(ev.code, ev.value):
+                    self.kbd_send()
+                if self.kbd.consumer_changed:
+                    self.kbd.consumer_changed = False
+                    self.send(lambda: self.dev.consumer(self.kbd.report_consumer()))
+                if self.kbd.system_changed:
+                    self.kbd.system_changed = False
+                    self.send(lambda: self.dev.system(self.kbd.report_system()))
+            if toggled:
+                self.set_remote(not self.remote)
+            return
+        if self.remote and tr is not None:
+            tr.handle(ev)
+
+    def keepalive(self) -> None:
+        if self.remote and self.dev and time.monotonic() - self.last_sent > KEEPALIVE_SEC:
+            self.kbd_send()
+
+    def run(self) -> int:
+        self.ensure_device()
+        self.rescan()
+        hk = self.args.hotkey
+        print(f"ready. ホットキー: {hk} をダブルタップでリモート/ローカル切替（Ctrl+C で終了）", flush=True)
+        next_scan = time.monotonic() + RESCAN_SEC
+        while not self.stop:
+            fds = {d.fd: path for path, (d, _, _) in self.inputs.items()}
+            try:
+                r, _, _ = select.select(list(fds), [], [], 0.1)
+            except (OSError, ValueError):
+                r = []
+                self.rescan()
+            for fd in r:
+                path = fds[fd]
+                try:
+                    for ev in self.inputs[path][0].read():
+                        self.handle(path, ev)
+                except (OSError, KeyError):
+                    if path in self.inputs:
+                        print(f"input removed: {path}", flush=True)
+                        self.forget(path)
+            self.keepalive()
+            now = time.monotonic()
+            if now >= next_scan:
+                next_scan = now + RESCAN_SEC
+                self.rescan()
+                if self.dev is None:
+                    self.ensure_device()
+        return 0
+
+    def shutdown(self) -> None:
+        self.stop = True
+        if self.remote:
+            self.set_remote(False, reason="終了")
+        self.ungrab_all()
+        if self.dev:
+            self.dev.close()
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="remkm-agent")
+    ap.add_argument("--port")
+    ap.add_argument("--hotkey", default="rightctrl", help="ダブルタップで切替えるキー（evdev 名, 例: rightctrl, scrolllock）")
+    ap.add_argument("--hotkey-window", type=float, default=0.4)
+    ap.add_argument("--remote-os", choices=sorted(keymap.SPECIAL_COMBOS), default="native",
+                    help="マイクミュート/表示切替キーの送り方: windows=Win+Alt+K/Win+P, linux=F20/Super+P, "
+                         "native=HID System Control（0xA9/0xB5）のまま")
+    ap.add_argument("--touchpad-speed", type=float, default=2.5)
+    ap.add_argument("--no-natural-scroll", action="store_true", help="タッチパッドのスクロールを従来方向にする")
+    ap.add_argument("--no-button-scroll", action="store_true", help="TrackPoint の中ボタンスクロールを無効化")
+    ap.add_argument("--stick-scroll-units", type=float, default=12.0,
+                    help="TrackPoint スクロール 1 段あたりの移動量（小さいほど速い）")
+    ap.add_argument("--only", action="append", help="この名前の入力デバイスだけ使う（複数指定可）")
+    ap.add_argument("-v", "--verbose", action="store_true")
+    args = ap.parse_args(argv)
+
+    agent = Agent(args)
+    signal.signal(signal.SIGTERM, lambda *_: setattr(agent, "stop", True))
+    try:
+        return agent.run()
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        agent.shutdown()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
