@@ -13,9 +13,9 @@
 
 static const char *TAG = "remkm";
 
-#define LINK_BAUD 2000000
+#define LINK_BAUD 4000000
 #define DISK_BYTES (4 * 1024 * 1024)
-#define FW_VERSION "0.4.0"
+#define FW_VERSION "0.5.0"
 
 static bool s_msc_enabled;
 

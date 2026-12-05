@@ -14,7 +14,9 @@
 
 #define LINK_UART UART_NUM_0
 
+static const char *TAG = "link";
 static SemaphoreHandle_t s_tx_lock;
+static QueueHandle_t s_uart_q;
 static link_handler_t s_handler;
 static uint8_t s_tx_body[FRAME_MAX_BODY];
 static uint8_t s_tx_enc[FRAME_MAX_ENCODED + 2];
@@ -106,17 +108,34 @@ static void rx_task(void *arg)
                 }
                 continue;
             }
-            if (rlen && !overflow) {
+            if (rlen && overflow) {
+                ESP_LOGW(TAG, "frame too long (%u)", (unsigned)rlen);
+            } else if (rlen) {
                 int bl = cobs_decode(raw, rlen, body, sizeof(body));
                 if (bl >= 4) {
                     uint16_t crc = body[bl - 2] | (body[bl - 1] << 8);
                     if (crc16_ccitt(body, bl - 2) == crc) {
                         s_handler(body[0], body[1], &body[2], bl - 4);
+                    } else {
+                        ESP_LOGW(TAG, "crc mismatch (len %d)", bl);
                     }
+                } else {
+                    ESP_LOGW(TAG, "bad cobs (raw %u)", (unsigned)rlen);
                 }
             }
             rlen = 0;
             overflow = false;
+        }
+    }
+}
+
+/* UART ドライバのエラー（FIFO あふれ等）をログに出す */
+static void uart_evt_task(void *arg)
+{
+    uart_event_t ev;
+    for (;;) {
+        if (xQueueReceive(s_uart_q, &ev, portMAX_DELAY) && ev.type != UART_DATA) {
+            ESP_LOGW(TAG, "uart event %d", ev.type);
         }
     }
 }
@@ -133,9 +152,14 @@ esp_err_t link_start(int baud, link_handler_t handler)
         .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
         .source_clk = UART_SCLK_DEFAULT,
     };
-    ESP_ERROR_CHECK(uart_driver_install(LINK_UART, 8192, 8192, 0, NULL, 0));
+    ESP_ERROR_CHECK(uart_driver_install(LINK_UART, 8192, 8192, 16, &s_uart_q, 0));
     ESP_ERROR_CHECK(uart_param_config(LINK_UART, &cfg));
+    /* 既定の閾値（120/128 バイト）では 2 Mbaud で 40 µs しか余裕がなく、
+     * FAT 処理中に次のフレームが届くと HW FIFO があふれる。早めに割り込ませる */
+    ESP_ERROR_CHECK(uart_set_rx_full_threshold(LINK_UART, 32));
+    ESP_ERROR_CHECK(uart_set_rx_timeout(LINK_UART, 4));
     esp_log_set_vprintf(log_vprintf);
     xTaskCreatePinnedToCore(rx_task, "link_rx", 6144, NULL, 7, NULL, 0);
+    xTaskCreate(uart_evt_task, "link_evt", 3072, NULL, 5, NULL);
     return ESP_OK;
 }

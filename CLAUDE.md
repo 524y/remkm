@@ -62,4 +62,7 @@ cd host && ../.venv/bin/python -m remkm.cli ping
   （入れないとキーボード E2E ができず、手元アプリで入力ループになる）
 - Linux の `udisksctl power-off` は USB ポートごと切断する。リモート側は unmount / eject を使う
 - UART の受信はまとめ待ちしない（`uart_read_bytes` を長いタイムアウトで呼ぶと押下と解放が同時に処理され、押下が消える）
+- UART の RX FIFO 割り込み閾値は 32 バイトに下げてある（既定 120/128 だと、FAT 処理中に次のフレームが届くと
+  HW FIFO があふれる）。リンクは 4 Mbaud、ホストは最大 4 フレームを応答待ちせずに送る
+- ホスト側 `serial.read(n)` は n バイトか timeout まで待つ。受信ループは `read(1)` + `in_waiting` で読む
 - VID/PID 303A:4A10（KM のみ）/ 303A:4A11（KM+ストレージ）は試作用の仮値

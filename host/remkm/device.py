@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import glob
 import queue
 import struct
@@ -14,7 +15,8 @@ import serial
 
 from . import protocol as P
 
-DEFAULT_BAUD = 2_000_000
+DEFAULT_BAUD = 4_000_000
+LEGACY_BAUDS = (2_000_000,)  # fw 0.4.0 以前
 CH343_ID_GLOB = "/dev/serial/by-id/usb-1a86_*"
 
 
@@ -27,6 +29,14 @@ def find_port() -> str:
 
 class DeviceError(Exception):
     pass
+
+
+class DeviceTimeout(DeviceError):
+    pass
+
+
+WINDOW = 4         # 応答を待たずに送る要求の数（ESP32 の UART 受信バッファ 8 KiB に収まる範囲）
+READ_CHUNK = 1023  # FS_READ 1 回の最大長（RESP の payload 1024 - status 1）
 
 
 @dataclass
@@ -47,11 +57,11 @@ class FsEntry(NamedTuple):
 
 
 class Device:
-    def __init__(self, port: str | None = None, baud: int = DEFAULT_BAUD, on_log=None, on_event=None):
+    def __init__(self, port: str | None = None, baud: int | None = None, on_log=None, on_event=None):
         self.port_name = port or find_port()
         ser = serial.Serial()
         ser.port = self.port_name
-        ser.baudrate = baud
+        ser.baudrate = baud or DEFAULT_BAUD
         ser.timeout = 0.05
         # 自動リセット回路（EN = RTS & !DTR, IO0 = DTR & !RTS）を動かさないため、
         # カーネルが open 時に設定する DTR=1, RTS=1 のまま変更しない。
@@ -71,6 +81,20 @@ class Device:
         self._stop = False
         self._thread = threading.Thread(target=self._rx_loop, daemon=True)
         self._thread.start()
+        if baud is None:
+            self._probe_baud()
+
+    def _probe_baud(self) -> None:
+        """既定の速度で応答がなければ旧ファームの速度を試す（どれもだめなら既定に戻す）。"""
+        for b in (DEFAULT_BAUD, *LEGACY_BAUDS):
+            self.ser.baudrate = b
+            for _ in range(2):
+                try:
+                    self.request(P.PING, timeout=0.3)
+                    return
+                except DeviceError:
+                    pass
+        self.ser.baudrate = DEFAULT_BAUD
 
     # --- low level -------------------------------------------------------
     def close(self) -> None:
@@ -96,23 +120,77 @@ class Device:
             self.ser.write(frame)
         return seq
 
-    def request(self, ftype: int, payload: bytes = b"", timeout: float = 2.0) -> bytes:
+    def _submit(self, ftype: int, payload: bytes) -> tuple[int, queue.Queue]:
         seq = self._next_seq()
         q: queue.Queue = queue.Queue()
         self._resp[seq] = q
         try:
             with self._lock:
                 self.ser.write(P.encode_frame(ftype, seq, payload))
-            try:
-                data = q.get(timeout=timeout)
-            except queue.Empty:
-                raise DeviceError(f"応答タイムアウト (type=0x{ftype:02x})") from None
+        except BaseException:
+            self._resp.pop(seq, None)
+            raise
+        return seq, q
+
+    def _wait(self, ftype: int, seq: int, q: queue.Queue, timeout: float) -> bytes:
+        try:
+            data = q.get(timeout=timeout)
+        except queue.Empty:
+            raise DeviceTimeout(f"応答タイムアウト (type=0x{ftype:02x})") from None
         finally:
             self._resp.pop(seq, None)
         status = data[0] if data else 1
         if status != 0:
             raise DeviceError(f"status={P.STATUS_NAMES.get(status, status)} (type=0x{ftype:02x})")
         return data[1:]
+
+    def request(self, ftype: int, payload: bytes = b"", timeout: float = 2.0) -> bytes:
+        seq, q = self._submit(ftype, payload)
+        return self._wait(ftype, seq, q, timeout)
+
+    def pipeline(self, ftype: int, payloads, done=None, window: int = WINDOW,
+                 timeout: float = 2.0, retries: int = 3) -> list[bytes]:
+        """応答を待たずに最大 window 個の要求を流し、応答を順に返す（冪等な要求専用）。
+
+        応答が来なかった要求は再送する（フレームが壊れて捨てられた場合）。
+        done(data) が True を返したらそれ以上は送らない（先読みした分の応答は捨てる）。
+        """
+        it = iter(payloads)
+        pending: collections.deque = collections.deque()  # [payload, seq, queue, tries]
+        out: list[bytes] = []
+        more = True
+
+        def fill() -> None:
+            nonlocal more
+            while more and len(pending) < window:
+                try:
+                    p = next(it)
+                except StopIteration:
+                    more = False
+                    break
+                pending.append([p, *self._submit(ftype, p), 0])
+
+        try:
+            fill()
+            while pending:
+                ent = pending[0]
+                try:
+                    d = self._wait(ftype, ent[1], ent[2], timeout)
+                except DeviceTimeout:
+                    if ent[3] >= retries:
+                        raise
+                    ent[1], ent[2] = self._submit(ftype, ent[0])
+                    ent[3] += 1
+                    continue
+                pending.popleft()
+                out.append(d)
+                if done is not None and done(d):
+                    break
+                fill()
+        finally:
+            for ent in pending:
+                self._resp.pop(ent[1], None)
+        return out
 
     def _rx_loop(self) -> None:
         while not self._stop:
@@ -207,23 +285,23 @@ class Device:
         self.request(P.FS_UTIME, struct.pack("<I", mtime) + name.encode())
 
     def fs_read(self, name: str) -> bytes:
-        data = bytearray()
-        while True:
-            chunk = self.request(P.FS_READ, struct.pack("<IH", len(data), 1000) + name.encode())
-            data += chunk
-            if len(chunk) < 1000:
-                return bytes(data)
+        nb = name.encode()
+
+        def reqs():
+            off = 0
+            while True:  # サイズは不明なので先読みし、短い応答で止める
+                yield struct.pack("<IH", off, READ_CHUNK) + nb
+                off += READ_CHUNK
+
+        return b"".join(self.pipeline(P.FS_READ, reqs(), done=lambda d: len(d) < READ_CHUNK))
 
     def fs_write(self, name: str, data: bytes) -> None:
         hdr = name.encode() + b"\x00"
         step = P.MAX_PAYLOAD - 4 - len(hdr)
-        off = 0
-        while True:
-            chunk = data[off:off + step]
-            self.request(P.FS_WRITE, struct.pack("<I", off) + hdr + chunk)
-            off += len(chunk)
-            if off >= len(data):
-                break
+        reqs = [struct.pack("<I", off) + hdr + data[off:off + step] for off in range(0, max(len(data), 1), step)]
+        # offset 0 はファイルを作り直す（切り詰める）ので、先に単独で済ませる
+        self.pipeline(P.FS_WRITE, reqs[:1])
+        self.pipeline(P.FS_WRITE, reqs[1:])
 
     def fs_delete(self, name: str) -> None:
         self.request(P.FS_DELETE, name.encode())
