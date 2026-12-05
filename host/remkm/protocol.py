@@ -1,4 +1,4 @@
-"""remkm シリアルプロトコル v3（docs/protocol.md）のエンコード・デコード。"""
+"""remkm シリアルプロトコル v4（docs/protocol.md）のエンコード・デコード。"""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ RELEASE_ALL = 0x04
 PING = 0x05
 CONSUMER = 0x06
 SYSTEM = 0x07
+FOCUS = 0x08
 MSC_ENABLE = 0x10
 MEDIA = 0x11
 FS_LIST = 0x20
@@ -29,6 +30,8 @@ EVENT_LED = 0x81
 LOG = 0x82
 EVENT_USB = 0x83
 EVENT_MEDIA = 0x84
+
+FOCUS_LOCAL, FOCUS_REMOTE, FOCUS_NONE = 0, 1, 2
 
 STATUS_NAMES = {0: "OK", 1: "ERR", 2: "BAD_REQUEST", 3: "BUSY", 4: "NOT_FOUND", 5: "NO_SPACE", 6: "DISABLED"}
 

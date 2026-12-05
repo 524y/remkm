@@ -36,6 +36,7 @@ from .translate import (HotkeyDetector, KeyboardState, PointerTranslator, Shared
 
 ESP_VID = 0x303A
 KEEPALIVE_SEC = 0.3
+FOCUS_SEC = 1.0  # 基板 LED 用。ファームは 3 秒来ないと「手元アプリなし」表示
 RESCAN_SEC = 2.0
 
 
@@ -145,6 +146,7 @@ class Agent:
         self.hotkey = HotkeyDetector(evdev.ecodes.ecodes[f"KEY_{args.hotkey.upper()}"], args.hotkey_window)
         self.lock = threading.RLock()
         self.last_sent = 0.0
+        self.last_focus = 0.0
         self.stop = False
         self.storage: StorageFollower | None = None
 
@@ -163,6 +165,7 @@ class Agent:
                 print(f"storage: キーボードの操作先に連動（手元: {self.args.sync_dir}）", flush=True)
             if self.storage:
                 self.storage.request(self.remote)
+            self.send_focus()
             return True
         except Exception as ex:  # noqa: BLE001
             if self.dev:
@@ -272,6 +275,7 @@ class Agent:
                 self.remote = True
                 for path in self.inputs:
                     self.grab(path)
+                self.send_focus()
                 notify("▶ リモート PC を操作中" + (f"（{reason}）" if reason else ""))
                 if self.storage:
                     self.storage.request(True)
@@ -285,6 +289,7 @@ class Agent:
                         self.dev.release_all()
                     except (OSError, DeviceError):
                         pass
+                self.send_focus()
                 notify("◀ ローカル PC に戻りました" + (f"（{reason}）" if reason else ""))
                 if self.storage and not self.stop:
                     self.storage.request(False)
@@ -317,9 +322,17 @@ class Agent:
         if self.remote and tr is not None:
             tr.handle(ev)
 
+    def send_focus(self, target: int | None = None) -> None:
+        if target is None:
+            target = P.FOCUS_REMOTE if self.remote else P.FOCUS_LOCAL
+        self.last_focus = time.monotonic()
+        self.send(lambda: self.dev.focus(target))
+
     def keepalive(self) -> None:
         if self.remote and self.dev and time.monotonic() - self.last_sent > KEEPALIVE_SEC:
             self.kbd_send()
+        if self.dev and time.monotonic() - self.last_focus > FOCUS_SEC:
+            self.send_focus()
 
     def run(self) -> int:
         self.ensure_device()
@@ -360,6 +373,11 @@ class Agent:
             self.set_remote(False, reason="終了")
         self.ungrab_all()
         if self.dev:
+            try:
+                self.dev.focus(P.FOCUS_NONE)
+                time.sleep(0.02)
+            except (OSError, DeviceError):
+                pass
             self.dev.close()
 
 

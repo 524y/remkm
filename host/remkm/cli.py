@@ -9,6 +9,7 @@
   python -m remkm.cli ls | put FILE [NAME] | get NAME [OUT] | rm NAME | format
   python -m remkm.cli pull [DIR] [--keep-local]   # 全ファイルを DIR（既定 ~/remkm-storage）へ上書きコピー
   python -m remkm.cli msc on|off
+  python -m remkm.cli focus local|remote|none [SEC]   # 基板 LED の表示確認（SEC 秒保持、既定 5）
   python -m remkm.cli log         # デバイスのログを表示し続ける
   python -m remkm.cli reset       # ESP32 をリセット（DTR パルス）
 """
@@ -43,6 +44,8 @@ def main(argv=None) -> int:
     p = sub.add_parser("pull", help="ストレージの全ファイルを DIR へコピー（media を一時的に local にする）")
     p.add_argument("dir", nargs="?", help=f"コピー先（既定: $REMKM_DIR か {sync.default_dir()}）")
     p.add_argument("--keep-local", action="store_true", help="終わっても media を remote に戻さない")
+    p = sub.add_parser("focus"); p.add_argument("target", choices=["local", "remote", "none"])
+    p.add_argument("sec", type=float, nargs="?", default=5.0)
     p = sub.add_parser("msc"); p.add_argument("state", choices=["on", "off"])
     sub.add_parser("log")
     sub.add_parser("reset")
@@ -102,6 +105,16 @@ def main(argv=None) -> int:
                   f"({dt:.1f}s, {res.nbytes / 1024 / max(dt, 1e-3):.0f} KiB/s)", file=sys.stderr)
         elif a.cmd == "format":
             dev.fs_format()
+        elif a.cmd == "focus":
+            from . import protocol as P
+            target = {"local": P.FOCUS_LOCAL, "remote": P.FOCUS_REMOTE, "none": P.FOCUS_NONE}[a.target]
+            end = time.monotonic() + a.sec
+            try:
+                while time.monotonic() < end:  # ファームは 3 秒フレームが来ないと「手元アプリなし」に戻す
+                    dev.focus(target)
+                    time.sleep(1.0)
+            except KeyboardInterrupt:
+                pass
         elif a.cmd == "msc":
             dev.msc_enable(a.state == "on")
         elif a.cmd == "log":

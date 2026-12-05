@@ -1,0 +1,15 @@
+menu "remkm"
+
+    config REMKM_LED_GPIO
+        int "状態表示 RGB LED（WS2812）の GPIO（-1 で無効）"
+        range -1 48
+        default 48
+        help
+            DevKitC-1 v1.0 と多くの互換ボードは GPIO48、v1.1 は GPIO38。
+
+    config REMKM_LED_BRIGHTNESS
+        int "LED の明るさ（各色の最大値 1..255）"
+        range 1 255
+        default 2
+
+endmenu

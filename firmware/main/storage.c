@@ -17,6 +17,7 @@
 #include "freertos/semphr.h"
 #include "tinyusb_msc.h"
 #include "proto.h"
+#include "status_led.h"
 
 static const char *TAG = "storage";
 
@@ -25,6 +26,22 @@ static esp_blockdev_handle_t s_bdev;
 static uint32_t s_kib;
 static SemaphoreHandle_t s_lock;
 static storage_owner_cb_t s_cb;
+
+/* MSC（リモート PC）と FATFS（ESP32 側）のどちらの読み書きも LED のアクセス表示に出す */
+static const esp_blockdev_ops_t *s_ops_orig;
+static esp_blockdev_ops_t s_ops;
+
+static esp_err_t led_read(esp_blockdev_handle_t h, uint8_t *dst, size_t dst_size, uint64_t addr, size_t len)
+{
+    status_led_activity();
+    return s_ops_orig->read(h, dst, dst_size, addr, len);
+}
+
+static esp_err_t led_write(esp_blockdev_handle_t h, const uint8_t *src, uint64_t addr, size_t len)
+{
+    status_led_activity();
+    return s_ops_orig->write(h, src, addr, len);
+}
 
 static void msc_event_cb(tinyusb_msc_storage_handle_t handle, tinyusb_msc_event_t *event, void *arg)
 {
@@ -47,6 +64,11 @@ esp_err_t storage_init(size_t bytes, storage_owner_cb_t cb)
         ESP_LOGE(TAG, "blockdev create failed: %s", esp_err_to_name(err));
         return err;
     }
+    s_ops_orig = s_bdev->ops;
+    s_ops = *s_ops_orig;
+    s_ops.read = led_read;
+    s_ops.write = led_write;
+    s_bdev->ops = &s_ops;
 
     tinyusb_msc_driver_config_t drv = {
         .user_flags.auto_mount_off = 1,  /* 所有権はホストからのコマンドで明示的に切り替える */

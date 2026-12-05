@@ -8,6 +8,7 @@
 #include "frame.h"
 #include "link.h"
 #include "proto.h"
+#include "status_led.h"
 #include "storage.h"
 #include "usb_km.h"
 #include "zfs.h"
@@ -16,7 +17,7 @@ static const char *TAG = "remkm";
 
 #define LINK_BAUD 4000000
 #define DISK_BYTES (4 * 1024 * 1024)
-#define FW_VERSION "0.6.0"
+#define FW_VERSION "0.7.0"
 
 static bool s_msc_enabled;
 
@@ -46,6 +47,7 @@ static void on_led(uint8_t leds) { link_send(T_EVENT_LED, 0, &leds, 1); }
 static void on_usb_state(bool mounted, bool suspended)
 {
     uint8_t p[2] = {mounted, suspended};
+    status_led_usb(mounted, suspended);
     link_send(T_EVENT_USB, 0, p, 2);
 }
 
@@ -64,6 +66,7 @@ static void restart_task(void *arg)
 static void handle(uint8_t type, uint8_t seq, const uint8_t *p, size_t len)
 {
     usb_km_touch();
+    status_led_host_seen();
     static uint8_t buf[FRAME_MAX_PAYLOAD_RESP];
     size_t out = 0;
     int st;
@@ -98,6 +101,9 @@ static void handle(uint8_t type, uint8_t seq, const uint8_t *p, size_t len)
         return;
     case T_SYSTEM:
         if (len >= 2) usb_km_system(p[0], p[1]);
+        return;
+    case T_FOCUS:
+        if (len >= 1) status_led_focus(p[0] <= FOCUS_NONE ? (focus_t)p[0] : FOCUS_NONE);
         return;
     case T_RELEASE_ALL:
         usb_km_release_all();
@@ -239,6 +245,7 @@ void app_main(void)
         nvs_flash_erase();
         nvs_flash_init();
     }
+    status_led_start();
     link_start(LINK_BAUD, handle);
     ESP_LOGI(TAG, "remkm firmware " FW_VERSION);
 

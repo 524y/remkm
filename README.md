@@ -31,6 +31,21 @@ idf.py -p /dev/serial/by-id/usb-1a86_USB_Single_Serial_*-if00 -b 921600 flash
 
 書き込み前に手元アプリ（remkm.agent / cli）を終了しておくこと（COM ポートが競合して書き込みモードで止まる）。
 
+### 状態 LED
+
+基板の RGB LED（WS2812）で状態を表示する。GPIO は `idf.py menuconfig` の remkm → LED の GPIO（既定 48。DevKitC-1 v1.1 は 38）。
+
+| 表示 | 意味 |
+|---|---|
+| 緑 / 青 | ローカルを操作中 / リモートを操作中 |
+| 黄 | 手元アプリが動いていない |
+| 赤 | リモート PC と USB がつながっていない |
+| 点滅 | ストレージの読み書き中（切り替えない方がよい） |
+| ゆっくり明滅 | リモート PC がスリープ中 |
+| 赤が一瞬 | シリアルの受信エラー |
+
+`python -m remkm.cli focus local|remote|none` で色を確認できる。
+
 ## 手元アプリ
 
 ```sh

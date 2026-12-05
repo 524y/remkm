@@ -1,4 +1,4 @@
-# remkm シリアルプロトコル v3
+# remkm シリアルプロトコル v4
 
 ローカル PC ⇔ ESP32-S3（UART0 / CH343 経由）の通信仕様。言語非依存。
 
@@ -34,6 +34,7 @@ body = type:u8  seq:u8  payload[0..1024]  crc16:u16le
 | 0x04 | RELEASE_ALL | なし | RESP |
 | 0x05 | PING | なし | RESP + status |
 | 0x07 | SYSTEM | usage1:u8, usage2:u8（HID Generic Desktop の System Control。0xA0..0xB7 のみ有効: 0xA9 マイクミュート, 0xB5 表示切替。0=なし） | なし |
+| 0x08 | FOCUS | target:u8（0=ローカル操作中, 1=リモート操作中, 2=なし。基板の LED 表示用。手元アプリは 1 秒ごとに送る） | なし |
 | 0x06 | CONSUMER | usage1:u16, usage2:u16（HID Consumer Page 0x0C。0=なし。押下中の状態を送る） | なし |
 | 0x10 | MSC_ENABLE | enable:u8（0/1）。NVS に保存し USB を再列挙する | RESP |
 | 0x11 | MEDIA | owner:u8（0=local: リモートには「メディアなし」、1=remote: リモートに提示） | RESP |
@@ -85,7 +86,7 @@ more:u8  { size:u32  mtime:u32  name_len:u8  name:utf8 }...
 - 応答に入りきらないときは `more=1`。ホストは `start` を受け取った件数だけ進めて再要求する
 - `mtime`（FS_UTIME も同じ）: FAT の日時（タイムゾーンを持たないローカル時刻）を UTC とみなした epoch 秒。
   2 秒単位。ホストは自分のタイムゾーンで実時刻と変換する（リモート PC も同じタイムゾーンである前提）
-- v1 との違い: FS_LIST の `more` と `mtime`、FS_UTIME を追加（v2）、FS_WRITE_Z / FS_READ_Z を追加（v3）
+- v1 との違い: FS_LIST の `more` と `mtime`、FS_UTIME を追加（v2）、FS_WRITE_Z / FS_READ_Z を追加（v3）、FOCUS を追加（v4）
 
 ### FS_READ_Z 応答 data
 
@@ -103,6 +104,21 @@ flags:u8  n:u16  data...
 - **キープアライブ**: デバイスは最後の有効フレームから 1000 ms 経過すると RELEASE_ALL 相当を実行する。
   ホストはキーやボタンを押している間、200 ms ごとに最新状態（KBD/MOUSE）か PING を送ること。
 - 接続断・USB 再列挙時も全解放する。
+
+## 状態 LED
+
+基板の RGB LED（WS2812、GPIO はファームの `CONFIG_REMKM_LED_GPIO`、既定 48）の表示。上ほど優先。
+
+| 表示 | 意味 |
+|---|---|
+| 白（起動直後 0.3 秒） | 起動した |
+| 赤が一瞬 | リンクの受信エラー（CRC 不一致・COBS 異常・長すぎるフレーム） |
+| 赤 | リモート PC と USB が未接続（未構成） |
+| 黄 | 手元アプリなし（FOCUS=2 か、3 秒間フレームが来ない） |
+| 青 / 緑 | リモートを操作中 / ローカルを操作中（FOCUS） |
+
+- ストレージ（MSC・FS_*）の読み書き中は上記の色で点滅する
+- リモート PC がサスペンド中は、上記の色でゆっくり明滅する
 
 ## USB 構成
 

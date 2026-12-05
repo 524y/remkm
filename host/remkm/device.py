@@ -247,6 +247,10 @@ class Device:
         u = (list(usages) + [0, 0])[:2]
         self.send(P.SYSTEM, bytes(u))
 
+    def focus(self, target: int) -> None:
+        """基板 LED の表示用に操作先を知らせる（P.FOCUS_LOCAL / FOCUS_REMOTE / FOCUS_NONE）。v3 以前のファームは無視する。"""
+        self.send(P.FOCUS, bytes([target]))
+
     def release_all(self) -> None:
         self.request(P.RELEASE_ALL)
 

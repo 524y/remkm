@@ -11,6 +11,7 @@
 #include "freertos/task.h"
 #include "frame.h"
 #include "proto.h"
+#include "status_led.h"
 
 #define LINK_UART UART_NUM_0
 
@@ -110,6 +111,7 @@ static void rx_task(void *arg)
             }
             if (rlen && overflow) {
                 ESP_LOGW(TAG, "frame too long (%u)", (unsigned)rlen);
+                status_led_error();
             } else if (rlen) {
                 int bl = cobs_decode(raw, rlen, body, sizeof(body));
                 if (bl >= 4) {
@@ -118,9 +120,11 @@ static void rx_task(void *arg)
                         s_handler(body[0], body[1], &body[2], bl - 4);
                     } else {
                         ESP_LOGW(TAG, "crc mismatch (len %d)", bl);
+                        status_led_error();
                     }
                 } else {
                     ESP_LOGW(TAG, "bad cobs (raw %u)", (unsigned)rlen);
+                    status_led_error();
                 }
             }
             rlen = 0;
