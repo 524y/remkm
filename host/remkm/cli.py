@@ -2,7 +2,7 @@
 
 例:
   python -m remkm.cli ping
-  python -m remkm.cli type "hello"
+  python -m remkm.cli type "hello" [--layout jis|us]
   python -m remkm.cli move 100 50
   python -m remkm.cli abs 16384 16384
   python -m remkm.cli media local|remote
@@ -32,6 +32,7 @@ def main(argv=None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("ping")
     p = sub.add_parser("type"); p.add_argument("text")
+    p.add_argument("--layout", choices=keymap.LAYOUTS, default="jis", help="リモート PC のキー配列")
     p = sub.add_parser("move"); p.add_argument("dx", type=int); p.add_argument("dy", type=int)
     p = sub.add_parser("abs"); p.add_argument("x", type=int); p.add_argument("y", type=int)
     p = sub.add_parser("click"); p.add_argument("button", type=int, nargs="?", default=1)
@@ -63,7 +64,7 @@ def main(argv=None) -> int:
             print(f"fw={s.fw_ver} proto={s.proto_ver} usb_mounted={s.usb_mounted} leds=0x{s.leds:02x} "
                   f"msc={s.msc_enabled} media={owner_name.get(s.media_owner)} disk={s.disk_kib}KiB")
         elif a.cmd == "type":
-            for mods, key in keymap.text_to_strokes(a.text):
+            for mods, key in keymap.text_to_strokes(a.text, a.layout):
                 dev.kbd(mods, [key]); time.sleep(0.008)
                 dev.kbd(0, []); time.sleep(0.008)
         elif a.cmd == "move":

@@ -8,6 +8,9 @@
 
 ホットキー（既定: 右 Ctrl のダブルタップ）でモード切替。Ctrl+C で終了（独占は自動で解除される）。
 
+ローカルモード中にこの端末へ 1 行打って Enter すると、その文字列をリモート PC にキー入力する
+（Enter 自体は送らない。空行の Enter で Enter を送る）。リモートのキー配列は --remote-layout（既定 jis）。
+
 ストレージ（MSC）が有効なら、ストレージはキーボードの操作先についていく（--no-sync で無効）:
   ローカルへ戻る → media local にして、ストレージと手元ディレクトリを同期（衝突時はストレージ優先）
   リモートへ移る → 同期（衝突時は手元優先）してから media remote
@@ -16,6 +19,7 @@
 from __future__ import annotations
 
 import argparse
+import codecs
 import os
 import select
 import shutil
@@ -32,12 +36,14 @@ from . import keymap
 from . import protocol as P
 from . import sync
 from .device import Device, DeviceError
-from .translate import (HotkeyDetector, KeyboardState, PointerTranslator, SharedButtons, TouchpadTranslator)
+from .translate import (HotkeyDetector, KeyboardState, PointerTranslator, SharedButtons, TouchpadTranslator,
+                        line_to_strokes)
 
 ESP_VID = 0x303A
 KEEPALIVE_SEC = 0.3
 FOCUS_SEC = 1.0  # 基板 LED 用。ファームは 3 秒来ないと「手元アプリなし」表示
 RESCAN_SEC = 2.0
+TYPE_GAP_SEC = 0.008  # 端末からの文字入力: 押下・解放の間隔
 
 
 def classify(dev: evdev.InputDevice) -> str | None:
@@ -149,6 +155,9 @@ class Agent:
         self.last_focus = 0.0
         self.stop = False
         self.storage: StorageFollower | None = None
+        self.stdin_fd: int | None = sys.stdin.fileno() if sys.stdin and sys.stdin.isatty() else None
+        self.stdin_dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self.stdin_buf = ""
 
     # --- device ---------------------------------------------------------
     def ensure_device(self) -> bool:
@@ -331,6 +340,38 @@ class Agent:
         else:
             print("警告: キーボードが見つかりません。ホットキーで切り替えられません", flush=True)
 
+    # --- text input from the terminal -------------------------------------
+    def read_stdin(self) -> None:
+        data = os.read(self.stdin_fd, 65536)
+        if not data:  # EOF（Ctrl+D）。以後は読まない
+            self.stdin_fd = None
+            return
+        self.stdin_buf += self.stdin_dec.decode(data)
+        *lines, self.stdin_buf = self.stdin_buf.split("\n")
+        for line in lines:
+            self.type_line(line)
+
+    def type_line(self, line: str) -> None:
+        if self.remote:
+            print("リモート操作中は文字列を送りません（ローカルに戻ってから入力してください）", flush=True)
+            return
+        try:
+            strokes = line_to_strokes(line, self.args.remote_layout)
+        except ValueError as ex:
+            print(f"送信しません: キー入力できない文字があります: {ex}", flush=True)
+            return
+        if not self.ensure_device():
+            return
+        with self.lock:
+            for mods, key in strokes:
+                self.send(lambda: self.dev.kbd(mods, [key]))
+                time.sleep(TYPE_GAP_SEC)
+                self.send(lambda: self.dev.kbd(0, []))
+                time.sleep(TYPE_GAP_SEC)
+                if not self.dev:
+                    return
+        print("→ Enter" if not line.strip("\r") else f"→ {len(strokes)} 文字", flush=True)
+
     def send_focus(self, target: int | None = None) -> None:
         if target is None:
             target = P.FOCUS_REMOTE if self.remote else P.FOCUS_LOCAL
@@ -350,9 +391,14 @@ class Agent:
             self.warn_no_keyboard()
         hk = self.args.hotkey
         print(f"ready. ホットキー: {hk} をダブルタップでリモート/ローカル切替（Ctrl+C で終了）", flush=True)
+        if self.stdin_fd is not None:
+            print(f"ローカルモード中: 1 行打って Enter でリモートに文字入力（Enter は送らない。空行で Enter。"
+                  f"配列 {self.args.remote_layout}）", flush=True)
         next_scan = time.monotonic() + RESCAN_SEC
         while not self.stop:
             fds = {d.fd: path for path, (d, _, _) in self.inputs.items()}
+            if self.stdin_fd is not None:
+                fds[self.stdin_fd] = None
             try:
                 r, _, _ = select.select(list(fds), [], [], 0.1)
             except (OSError, ValueError):
@@ -360,6 +406,9 @@ class Agent:
                 self.rescan()
             for fd in r:
                 path = fds[fd]
+                if path is None:
+                    self.read_stdin()
+                    continue
                 try:
                     for ev in self.inputs[path][0].read():
                         self.handle(path, ev)
@@ -400,6 +449,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--remote-os", choices=sorted(keymap.SPECIAL_COMBOS), default="native",
                     help="マイクミュート/表示切替キーの送り方: windows=Win+Alt+K/Win+P, linux=F20/Super+P, "
                          "native=HID System Control（0xA9/0xB5）のまま")
+    ap.add_argument("--remote-layout", choices=keymap.LAYOUTS, default="jis",
+                    help="端末から文字列を送るときのリモート PC のキー配列")
     ap.add_argument("--touchpad-speed", type=float, default=2.5)
     ap.add_argument("--no-natural-scroll", action="store_true", help="タッチパッドのスクロールを従来方向にする")
     ap.add_argument("--no-button-scroll", action="store_true", help="TrackPoint の中ボタンスクロールを無効化")

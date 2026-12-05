@@ -182,3 +182,38 @@ def test_native_system_keys():
     k = KeyboardState(combos=keymap.SPECIAL_COMBOS["windows"], system_map=keymap.SYSTEM_USAGE)
     k.apply(e.KEY_SWITCHVIDEOMODE, 1)
     assert k.report_system() == [] and k.report_keys() == [0x13]
+
+
+def test_char_to_stroke_layouts():
+    from remkm import keymap
+    S = keymap.MOD_LSHIFT
+    assert keymap.char_to_stroke("a", "jis") == (0, 0x04)
+    assert keymap.char_to_stroke("Z", "jis") == (S, 0x1D)
+    assert keymap.char_to_stroke("0", "jis") == (0, 0x27)
+    # 配列で変わる記号
+    assert keymap.char_to_stroke("@", "us") == (S, 0x1F)
+    assert keymap.char_to_stroke("@", "jis") == (0, 0x2F)
+    assert keymap.char_to_stroke('"', "jis") == (S, 0x1F)
+    assert keymap.char_to_stroke(":", "jis") == (0, 0x34)
+    assert keymap.char_to_stroke("\\", "jis") == (0, 0x87)
+    assert keymap.char_to_stroke("_", "jis") == (S, 0x87)
+    assert keymap.char_to_stroke("|", "jis") == (S, 0x89)
+    assert keymap.char_to_stroke("]", "jis") == (0, 0x32)
+    # 印字可能な ASCII はどちらの配列でもすべて打てる
+    printable = "".join(chr(c) for c in range(0x20, 0x7F))
+    for layout in keymap.LAYOUTS:
+        assert keymap.unsupported_chars(printable, layout) == []
+        # 同じキーに 2 文字が割り当たっていない
+        strokes = keymap.text_to_strokes(printable, layout)
+        assert len(set(strokes)) == len(strokes)
+    assert keymap.unsupported_chars("aあ\x01あ", "jis") == ["あ", "\x01"]
+
+
+def test_line_to_strokes():
+    import pytest
+    from remkm.translate import line_to_strokes
+    assert line_to_strokes("ab\n", "jis") == [(0, 0x04), (0, 0x05)]  # 改行は送らない
+    assert line_to_strokes("", "jis") == [(0, 0x28)]                # 空行は Enter
+    assert line_to_strokes("\r", "jis") == [(0, 0x28)]
+    with pytest.raises(ValueError, match="'あ'"):
+        line_to_strokes("aあ", "jis")

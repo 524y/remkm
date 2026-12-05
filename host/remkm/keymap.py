@@ -1,7 +1,7 @@
 """キーコード変換。
 
 - evdev キーコード（Linux）→ HID usage
-- 文字 → (修飾キー, HID usage)（テスト・テキスト入力用。US 配列前提）
+- 文字 → (修飾キー, HID usage)（テキスト入力用。US / JIS 配列）
 """
 
 from __future__ import annotations
@@ -83,32 +83,58 @@ SPECIAL_COMBOS: dict[str, dict[int, tuple[int, int]]] = {
 HID_TO_EV = {v: k for k, v in EV_TO_HID.items() if k != e.KEY_ZENKAKUHANKAKU}
 MOD_TO_EV = {v: k for k, v in EV_TO_MOD.items()}
 
-_US_SHIFTED = {'!': '1', '@': '2', '#': '3', '$': '4', '%': '5', '^': '6', '&': '7', '*': '8', '(': '9', ')': '0',
-               '_': '-', '+': '=', '{': '[', '}': ']', '|': '\\', ':': ';', '"': "'", '~': '`', '<': ',',
-               '>': '.', '?': '/'}
-_US_PLAIN = {'-': e.KEY_MINUS, '=': e.KEY_EQUAL, '[': e.KEY_LEFTBRACE, ']': e.KEY_RIGHTBRACE,
-             '\\': e.KEY_BACKSLASH, ';': e.KEY_SEMICOLON, "'": e.KEY_APOSTROPHE, '`': e.KEY_GRAVE,
-             ',': e.KEY_COMMA, '.': e.KEY_DOT, '/': e.KEY_SLASH, ' ': e.KEY_SPACE, '\n': e.KEY_ENTER,
-             '\t': e.KEY_TAB}
+_PUNCT = {  # 文字 → (shift するか, HID usage)。英数字以外
+    "us": {
+        '-': (0, 0x2D), '_': (1, 0x2D), '=': (0, 0x2E), '+': (1, 0x2E), '[': (0, 0x2F), '{': (1, 0x2F),
+        ']': (0, 0x30), '}': (1, 0x30), '\\': (0, 0x31), '|': (1, 0x31), ';': (0, 0x33), ':': (1, 0x33),
+        "'": (0, 0x34), '"': (1, 0x34), '`': (0, 0x35), '~': (1, 0x35), ',': (0, 0x36), '<': (1, 0x36),
+        '.': (0, 0x37), '>': (1, 0x37), '/': (0, 0x38), '?': (1, 0x38),
+        '!': (1, 0x1E), '@': (1, 0x1F), '#': (1, 0x20), '$': (1, 0x21), '%': (1, 0x22), '^': (1, 0x23),
+        '&': (1, 0x24), '*': (1, 0x25), '(': (1, 0x26), ')': (1, 0x27),
+    },
+    # JIS 配列。\ は「ろ」キー（Int1, 0x87）、| は ¥ キー（Int3, 0x89）の Shift、] は 0x32
+    "jis": {
+        '-': (0, 0x2D), '=': (1, 0x2D), '^': (0, 0x2E), '~': (1, 0x2E), '@': (0, 0x2F), '`': (1, 0x2F),
+        '[': (0, 0x30), '{': (1, 0x30), ']': (0, 0x32), '}': (1, 0x32), ';': (0, 0x33), '+': (1, 0x33),
+        ':': (0, 0x34), '*': (1, 0x34), ',': (0, 0x36), '<': (1, 0x36), '.': (0, 0x37), '>': (1, 0x37),
+        '/': (0, 0x38), '?': (1, 0x38), '\\': (0, 0x87), '_': (1, 0x87), '|': (1, 0x89),
+        '!': (1, 0x1E), '"': (1, 0x1F), '#': (1, 0x20), '$': (1, 0x21), '%': (1, 0x22), '&': (1, 0x23),
+        "'": (1, 0x24), '(': (1, 0x25), ')': (1, 0x26),
+    },
+}
+_COMMON = {' ': 0x2C, '\n': 0x28, '\t': 0x2B}
+LAYOUTS = tuple(_PUNCT)
 
 
-def char_to_stroke(c: str) -> tuple[int, int]:
-    """文字 → (mods, HID usage)。US 配列前提。"""
-    mods = 0
-    if c in _US_SHIFTED:
-        mods, c = MOD_LSHIFT, _US_SHIFTED[c]
-    if c.isalpha() and c.isascii():
-        if c.isupper():
-            mods |= MOD_LSHIFT
-        ev = getattr(e, f"KEY_{c.upper()}")
-    elif c.isdigit():
-        ev = getattr(e, f"KEY_{c}")
-    elif c in _US_PLAIN:
-        ev = _US_PLAIN[c]
-    else:
-        raise ValueError(f"unsupported char: {c!r}")
-    return mods, EV_TO_HID[ev]
+def char_to_stroke(c: str, layout: str = "us") -> tuple[int, int]:
+    """文字 → (mods, HID usage)。layout はリモート PC のキー配列（us / jis）。"""
+    if "a" <= c <= "z":
+        return 0, 0x04 + ord(c) - ord("a")
+    if "A" <= c <= "Z":
+        return MOD_LSHIFT, 0x04 + ord(c) - ord("A")
+    if "1" <= c <= "9":
+        return 0, 0x1E + ord(c) - ord("1")
+    if c == "0":
+        return 0, 0x27
+    if c in _COMMON:
+        return 0, _COMMON[c]
+    if c in _PUNCT[layout]:
+        shift, usage = _PUNCT[layout][c]
+        return (MOD_LSHIFT if shift else 0), usage
+    raise ValueError(f"unsupported char: {c!r}")
 
 
-def text_to_strokes(text: str) -> list[tuple[int, int]]:
-    return [char_to_stroke(c) for c in text]
+def unsupported_chars(text: str, layout: str = "us") -> list[str]:
+    """キー入力で打てない文字（日本語・制御文字など）。重複なし、出現順。"""
+    bad: list[str] = []
+    for c in text:
+        try:
+            char_to_stroke(c, layout)
+        except ValueError:
+            if c not in bad:
+                bad.append(c)
+    return bad
+
+
+def text_to_strokes(text: str, layout: str = "us") -> list[tuple[int, int]]:
+    return [char_to_stroke(c, layout) for c in text]

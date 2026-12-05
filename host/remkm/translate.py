@@ -321,3 +321,15 @@ class HotkeyDetector:
             self._taps.clear()
             return True
         return False
+
+
+def line_to_strokes(line: str, layout: str) -> list[tuple[int, int]]:
+    """端末の 1 行 → 送るキー (mods, usage) の列。末尾の改行は送らず、空行なら Enter だけを送る。
+
+    打てない文字があれば ValueError（メッセージにその文字を並べる）。
+    """
+    text = line.rstrip("\r\n") or "\n"
+    bad = keymap.unsupported_chars(text, layout)
+    if bad:
+        raise ValueError(" ".join(repr(c) for c in bad))
+    return keymap.text_to_strokes(text, layout)
