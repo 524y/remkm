@@ -297,6 +297,22 @@ def test_pull_sync(dev: Device) -> None:
             sync.pull(dev, d, keep_local=True)
             check("pull --keep-local", dev.ping().media_owner == 0)
 
+        # 圧縮転送（v3）: 縮むデータ・縮まないデータの往復
+        dev.media(False)
+        logtxt = b"".join(b"2026-12-05 12:00:%02d INFO e2e line %d ok\n" % (i % 60, i) for i in range(12000))
+        for label, blob in (("log", logtxt), ("random", os.urandom(300_000))):
+            t0 = time.monotonic()
+            dev.fs_write("e2e-z.bin", blob)
+            tw = time.monotonic() - t0
+            t0 = time.monotonic()
+            back = dev.fs_read("e2e-z.bin", len(blob))
+            tr = time.monotonic() - t0
+            check(f"compressed roundtrip ({label})", back == blob and dev.fs_read("e2e-z.bin") == blob)
+            print(f"  info  {label} {len(blob) // 1024} KiB: write {len(blob) / 1024 / tw:.0f} KiB/s, "
+                  f"read {len(blob) / 1024 / tr:.0f} KiB/s")
+        dev.fs_delete("e2e-z.bin")
+        dev.media(True)
+
         # 1 応答に入りきらない数のファイル（FS_LIST のページ分割）と更新日時
         dev.media(False)
         many = [f"e2e-many-{i:03d}-{'x' * 40}.txt" for i in range(60)]

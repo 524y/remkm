@@ -8,6 +8,7 @@ import queue
 import struct
 import threading
 import time
+import zlib
 from dataclasses import dataclass
 from typing import NamedTuple
 
@@ -37,6 +38,9 @@ class DeviceTimeout(DeviceError):
 
 WINDOW = 4         # 応答を待たずに送る要求の数（ESP32 の UART 受信バッファ 8 KiB に収まる範囲）
 READ_CHUNK = 1023  # FS_READ 1 回の最大長（RESP の payload 1024 - status 1）
+ZBLOCK_MAX = 8192  # FS_*_Z 1 回の伸長後の最大長（ファームの ZFS_BLOCK_MAX）
+Z_RESP_MAX = READ_CHUNK - 3  # FS_READ_Z 応答の data（flags, n の後）
+Z_MIN_FILE = 2048  # これより小さいファイルは圧縮しない
 
 
 @dataclass
@@ -90,7 +94,7 @@ class Device:
             self.ser.baudrate = b
             for _ in range(2):
                 try:
-                    self.request(P.PING, timeout=0.3)
+                    self.proto_ver = self.request(P.PING, timeout=0.3)[0]
                     return
                 except DeviceError:
                     pass
@@ -148,15 +152,17 @@ class Device:
         seq, q = self._submit(ftype, payload)
         return self._wait(ftype, seq, q, timeout)
 
-    def pipeline(self, ftype: int, payloads, done=None, window: int = WINDOW,
+    def pipeline(self, ftype: int | None, payloads, done=None, each=None, window: int = WINDOW,
                  timeout: float = 2.0, retries: int = 3) -> list[bytes]:
         """応答を待たずに最大 window 個の要求を流し、応答を順に返す（冪等な要求専用）。
 
+        ftype が None なら payloads の要素は (ftype, payload)。
         応答が来なかった要求は再送する（フレームが壊れて捨てられた場合）。
+        each(i, data) は i 番目の応答が届くたびに呼ぶ（payloads の生成を応答に合わせて変えられる）。
         done(data) が True を返したらそれ以上は送らない（先読みした分の応答は捨てる）。
         """
         it = iter(payloads)
-        pending: collections.deque = collections.deque()  # [payload, seq, queue, tries]
+        pending: collections.deque = collections.deque()  # [(ftype, payload), seq, queue, tries]
         out: list[bytes] = []
         more = True
 
@@ -168,21 +174,24 @@ class Device:
                 except StopIteration:
                     more = False
                     break
-                pending.append([p, *self._submit(ftype, p), 0])
+                fp = p if ftype is None else (ftype, p)
+                pending.append([fp, *self._submit(*fp), 0])
 
         try:
             fill()
             while pending:
                 ent = pending[0]
                 try:
-                    d = self._wait(ftype, ent[1], ent[2], timeout)
+                    d = self._wait(ent[0][0], ent[1], ent[2], timeout)
                 except DeviceTimeout:
                     if ent[3] >= retries:
                         raise
-                    ent[1], ent[2] = self._submit(ftype, ent[0])
+                    ent[1], ent[2] = self._submit(*ent[0])
                     ent[3] += 1
                     continue
                 pending.popleft()
+                if each is not None:
+                    each(len(out), d)
                 out.append(d)
                 if done is not None and done(d):
                     break
@@ -284,24 +293,115 @@ class Device:
         """FAT の更新日時を設定する（v2 以降。mtime は FsEntry.mtime と同じ表現）。"""
         self.request(P.FS_UTIME, struct.pack("<I", mtime) + name.encode())
 
-    def fs_read(self, name: str) -> bytes:
+    @property
+    def compression(self) -> bool:
+        if self.proto_ver is None:
+            self.ping()
+        return self.proto_ver >= 3
+
+    def _read_range(self, nb: bytes, buf: bytearray, start: int, end: int) -> None:
+        offs = range(start, end, READ_CHUNK)
+        for off, d in zip(offs, self.pipeline(P.FS_READ, [struct.pack("<IH", o, min(READ_CHUNK, end - o)) + nb
+                                                           for o in offs])):
+            if len(d) != min(READ_CHUNK, end - off):
+                raise DeviceError("FS_READ: ファイルの長さが変わった")
+            buf[off:off + len(d)] = d
+
+    def fs_read(self, name: str, size: int | None = None) -> bytes:
+        """size（fs_list の値）が分かっていれば、必要な範囲だけ要求し、v3 以降は圧縮して転送する。"""
         nb = name.encode()
+        if size is None:
+            def reqs():
+                off = 0
+                while True:  # サイズは不明なので先読みし、短い応答で止める
+                    yield struct.pack("<IH", off, READ_CHUNK) + nb
+                    off += READ_CHUNK
+
+            return b"".join(self.pipeline(P.FS_READ, reqs(), done=lambda d: len(d) < READ_CHUNK))
+
+        buf = bytearray(size)
+        if not self.compression or size < Z_MIN_FILE:
+            self._read_range(nb, buf, 0, size)
+            return bytes(buf)
+
+        # 圧縮: ESP32 の ROM の deflate は遅い（約 1.3 µs/バイト）ので、得をするのは 4 倍以上縮むデータ
+        # （ログ等）だけ。最初の 4 ブロック分が 1 応答に収まればそのファイルは圧縮で読み、
+        # 収まらなければ残りは通常の FS_READ にする。圧縮中は圧縮率に合わせてブロック長を変える
+        state = {"block": 4 * Z_RESP_MAX}  # 0 なら通常の FS_READ
+        issued: list[tuple[int, int, int]] = []  # (ftype, off, n)
+        gaps: list[tuple[int, int]] = []
 
         def reqs():
             off = 0
-            while True:  # サイズは不明なので先読みし、短い応答で止める
-                yield struct.pack("<IH", off, READ_CHUNK) + nb
-                off += READ_CHUNK
+            while off < size:
+                if state["block"]:
+                    n = min(state["block"], size - off)
+                    issued.append((P.FS_READ_Z, off, n))
+                    yield P.FS_READ_Z, struct.pack("<IH", off, n) + nb
+                else:
+                    n = min(READ_CHUNK, size - off)
+                    issued.append((P.FS_READ, off, n))
+                    yield P.FS_READ, struct.pack("<IH", off, n) + nb
+                off += n
 
-        return b"".join(self.pipeline(P.FS_READ, reqs(), done=lambda d: len(d) < READ_CHUNK))
+        def each(i: int, d: bytes) -> None:
+            ftype, off, n = issued[i]
+            if ftype == P.FS_READ:
+                got = d
+            else:
+                flags, k = d[0], struct.unpack_from("<H", d, 1)[0]
+                if flags & 1:
+                    got = zlib.decompress(d[3:], -15)
+                    if len(got) != k:
+                        raise DeviceError("FS_READ_Z: 伸長後の長さが違う")
+                    ratio = k / max(1, len(d) - 3)
+                    if state["block"]:
+                        state["block"] = max(Z_RESP_MAX, min(ZBLOCK_MAX, int(Z_RESP_MAX * ratio * 0.85)))
+                else:  # 収まらなかった: 入るだけ生で返ってくる
+                    got = d[3:3 + k]
+                    state["block"] = 0
+            buf[off:off + len(got)] = got
+            if len(got) < n:
+                gaps.append((off + len(got), off + n))
 
-    def fs_write(self, name: str, data: bytes) -> None:
+        self.pipeline(None, reqs(), each=each)
+        for start, end in gaps:
+            self._read_range(nb, buf, start, end)
+        return bytes(buf)
+
+    def _write_reqs(self, name: str, data: bytes) -> list[tuple[int, bytes]]:
         hdr = name.encode() + b"\x00"
         step = P.MAX_PAYLOAD - 4 - len(hdr)
-        reqs = [struct.pack("<I", off) + hdr + data[off:off + step] for off in range(0, max(len(data), 1), step)]
+        if not self.compression or len(data) < Z_MIN_FILE:
+            return [(P.FS_WRITE, struct.pack("<I", off) + hdr + data[off:off + step])
+                    for off in range(0, max(len(data), 1), step)]
+        zmax = P.MAX_PAYLOAD - 6 - len(hdr)
+        reqs, off = [], 0
+        while off < len(data):
+            n = min(ZBLOCK_MAX, len(data) - off)
+            z = None
+            for _ in range(4):  # 収まる長さまで縮める
+                if n < 2 * step:
+                    break
+                c = zlib.compressobj(6, zlib.DEFLATED, -15)
+                z = c.compress(data[off:off + n]) + c.flush()
+                if len(z) <= zmax:
+                    break
+                n = int(n * zmax / len(z) * 0.95)
+                z = None
+            if z is not None:
+                reqs.append((P.FS_WRITE_Z, struct.pack("<IH", off, n) + hdr + z))
+            else:  # 縮まない
+                n = min(step, len(data) - off)
+                reqs.append((P.FS_WRITE, struct.pack("<I", off) + hdr + data[off:off + n]))
+            off += n
+        return reqs
+
+    def fs_write(self, name: str, data: bytes) -> None:
+        reqs = self._write_reqs(name, data)
         # offset 0 はファイルを作り直す（切り詰める）ので、先に単独で済ませる
-        self.pipeline(P.FS_WRITE, reqs[:1])
-        self.pipeline(P.FS_WRITE, reqs[1:])
+        self.pipeline(None, reqs[:1])
+        self.pipeline(None, reqs[1:])
 
     def fs_delete(self, name: str) -> None:
         self.request(P.FS_DELETE, name.encode())

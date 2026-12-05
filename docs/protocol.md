@@ -1,4 +1,4 @@
-# remkm シリアルプロトコル v2
+# remkm シリアルプロトコル v3
 
 ローカル PC ⇔ ESP32-S3（UART0 / CH343 経由）の通信仕様。言語非依存。
 
@@ -43,6 +43,8 @@ body = type:u8  seq:u8  payload[0..1024]  crc16:u16le
 | 0x23 | FS_DELETE | name:utf8 | RESP |
 | 0x24 | FS_FORMAT | なし | RESP |
 | 0x25 | FS_UTIME | mtime:u32, name:utf8（FAT の更新日時を設定。mtime は下記の FAT 日時） | RESP |
+| 0x26 | FS_WRITE_Z | offset:u32, rawlen:u16, name:utf8 の後に 0x00、zdata（raw deflate。伸長後 rawlen バイト、最大 8192）。offset=0 で新規作成・切り詰め | RESP |
+| 0x27 | FS_READ_Z | offset:u32, rawlen:u16（最大 8192）, name:utf8 | RESP + zread |
 
 FS_* は media owner = local のときのみ受け付ける（remote 中は `BUSY`）。
 
@@ -83,7 +85,18 @@ more:u8  { size:u32  mtime:u32  name_len:u8  name:utf8 }...
 - 応答に入りきらないときは `more=1`。ホストは `start` を受け取った件数だけ進めて再要求する
 - `mtime`（FS_UTIME も同じ）: FAT の日時（タイムゾーンを持たないローカル時刻）を UTC とみなした epoch 秒。
   2 秒単位。ホストは自分のタイムゾーンで実時刻と変換する（リモート PC も同じタイムゾーンである前提）
-- v1 との違い: FS_LIST の `more` と `mtime`、FS_UTIME を追加
+- v1 との違い: FS_LIST の `more` と `mtime`、FS_UTIME を追加（v2）、FS_WRITE_Z / FS_READ_Z を追加（v3）
+
+### FS_READ_Z 応答 data
+
+```
+flags:u8  n:u16  data...
+```
+
+- `flags` bit0 = 1: `data` は offset から n バイトを raw deflate で圧縮したもの（応答に収まった場合）
+- `flags` bit0 = 0: 圧縮しても応答に収まらなかったので、`data` は offset から n バイトの生データ（入るだけ）
+- n が要求より短いのはファイル末尾か非圧縮の場合。残りはホストが FS_READ で読む
+- 圧縮はデバイスの ROM の deflate で、約 1.3 µs/バイトかかる。ホストは 4 倍以上縮むデータでだけ使う
 
 ## 安全機構
 

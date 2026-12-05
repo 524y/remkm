@@ -1,4 +1,4 @@
-idf_component_register(SRCS "main.c" "frame.c" "link.c" "usb_km.c" "storage.c"
+idf_component_register(SRCS "main.c" "frame.c" "link.c" "usb_km.c" "storage.c" "zfs.c"
                        INCLUDE_DIRS "."
-                       PRIV_REQUIRES fatfs vfs esp_psram nvs_flash esp_driver_uart esp_timer
+                       PRIV_REQUIRES fatfs vfs esp_psram nvs_flash esp_driver_uart esp_timer esp_rom
                                      esp_blockdev esp_blockdev_util)

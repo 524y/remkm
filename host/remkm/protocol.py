@@ -1,4 +1,4 @@
-"""remkm シリアルプロトコル v2（docs/protocol.md）のエンコード・デコード。"""
+"""remkm シリアルプロトコル v3（docs/protocol.md）のエンコード・デコード。"""
 
 from __future__ import annotations
 
@@ -20,6 +20,8 @@ FS_WRITE = 0x22
 FS_DELETE = 0x23
 FS_FORMAT = 0x24
 FS_UTIME = 0x25
+FS_WRITE_Z = 0x26
+FS_READ_Z = 0x27
 
 # device -> host
 RESP = 0x80

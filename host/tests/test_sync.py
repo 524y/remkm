@@ -66,7 +66,7 @@ class FakeDevice:
         assert self.owner == 0, "remote 中に FS を使った"
         return [FsEntry(n, len(d), self.mtime) for n, d in self.files.items()]
 
-    def fs_read(self, name):
+    def fs_read(self, name, size=None):
         assert self.owner == 0
         return self.files[name]
 
@@ -112,7 +112,7 @@ def test_pull_when_already_local_does_not_switch(tmp_path):
 
 def test_pull_restores_remote_on_error(tmp_path):
     dev = FakeDevice({"a": b"1"}, owner=1)
-    dev.fs_read = lambda name: (_ for _ in ()).throw(RuntimeError("boom"))
+    dev.fs_read = lambda name, size=None: (_ for _ in ()).throw(RuntimeError("boom"))
     with pytest.raises(RuntimeError):
         S.pull(dev, str(tmp_path))
     assert dev.owner == 1

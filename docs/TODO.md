@@ -21,7 +21,7 @@
 - [ ] 常駐化（systemd user service）
 - [x] ストレージ同期の差分化: FS_LIST に更新日時を追加し、変わったファイルだけ読む
 - [x] 転送の高速化: 応答を待たずに複数フレームを送る＋再送、4 Mbaud（読み 120→384、書き 115→266 KiB/s）
-- [ ] 転送の圧縮: push は zlib + ESP32 ROM の tinfl で伸長、pull は ESP32 側で deflate（小さくなるときだけ）
+- [x] 転送の圧縮: push はホストで deflate → ROM の tinfl で伸長、pull は ROM の tdefl（4 倍以上縮むときだけ。ROM の tdefl が遅いため）
 - [ ] ストレージのサブディレクトリ対応（FS_LIST/READ/WRITE がルート直下のみ）
 
 ## ファームウェア

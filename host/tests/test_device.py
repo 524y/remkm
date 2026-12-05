@@ -2,6 +2,7 @@
 
 import queue
 import struct
+import zlib
 
 import pytest
 
@@ -14,6 +15,7 @@ class FakeSerial:
 
     files: dict[str, bytearray] = {}
     drop: set[int] = set()
+    proto = 3
 
     def __init__(self):
         self.port = self.baudrate = self.timeout = None
@@ -23,6 +25,7 @@ class FakeSerial:
         self.nframes = 0
         self.max_inflight = 0
         self.writes_seen: list[int] = []
+        self.zwrites = 0
 
     def open(self):
         pass
@@ -50,14 +53,28 @@ class FakeSerial:
 
     def handle(self, ftype, p):
         if ftype == P.PING:
-            return bytes([0, 2, 0, 0, 1, 0]) + struct.pack("<I", 4096) + b"t"
+            return bytes([0, FakeSerial.proto, 0, 0, 1, 0]) + struct.pack("<I", 4096) + b"t"
         if ftype == P.FS_READ:
             off, n = struct.unpack("<IH", p[:6])
             return b"\x00" + bytes(FakeSerial.files[p[6:].decode()][off:off + n])
-        if ftype == P.FS_WRITE:
-            (off,) = struct.unpack("<I", p[:4])
-            z = p.index(0, 4)
-            name, data = p[4:z].decode(), p[z + 1:]
+        if ftype == P.FS_READ_Z:
+            off, n = struct.unpack("<IH", p[:6])
+            raw = bytes(FakeSerial.files[p[6:].decode()][off:off + min(n, 8192)])
+            c = zlib.compressobj(6, zlib.DEFLATED, -15)
+            z = c.compress(raw) + c.flush()
+            if raw and len(z) <= 1023 - 1 - 3:
+                return b"\x00" + struct.pack("<BH", 1, len(raw)) + z
+            raw = raw[:1019]
+            return b"\x00" + struct.pack("<BH", 0, len(raw)) + raw
+        if ftype in (P.FS_WRITE, P.FS_WRITE_Z):
+            hl = 4 if ftype == P.FS_WRITE else 6
+            off = struct.unpack("<I", p[:4])[0]
+            z = p.index(0, hl)
+            name, data = p[hl:z].decode(), p[z + 1:]
+            if ftype == P.FS_WRITE_Z:
+                data = zlib.decompress(data, -15)
+                assert len(data) == struct.unpack("<H", p[4:6])[0] and len(data) <= 8192
+                self.zwrites += 1
             self.writes_seen.append(off)
             f = FakeSerial.files.setdefault(name, bytearray())
             if off == 0:
@@ -79,12 +96,49 @@ def dev(monkeypatch):
     d.close()
 
 
+def text(n):
+    words = b"remkm storage sync log line alpha beta gamma 0123456789 ".split()
+    out, i = bytearray(), 0
+    while len(out) < n:
+        out += words[(i * 7) % len(words)] + (b"\n" if i % 9 == 0 else b" ")
+        i += 1
+    return bytes(out[:n])
+
+
+@pytest.mark.parametrize("kind", ["text", "random", "mixed", "zeros"])
+def test_compressed_roundtrip(dev, kind):
+    import os
+    n = 50_000
+    data = {"text": text(n), "random": os.urandom(n), "zeros": bytes(n),
+            "mixed": text(n // 2) + os.urandom(n // 4) + text(n // 4)}[kind]
+    dev.fs_write("f", data)
+    assert bytes(FakeSerial.files["f"]) == data
+    assert dev.fs_read("f", len(data)) == data
+    frames = dev.ser.nframes
+    assert dev.fs_read("f") == data
+    if kind in ("text", "zeros"):
+        assert dev.ser.zwrites > 0
+        assert frames < 40  # 非圧縮なら書き 50 + 読み 50 フレーム以上
+
+
+def test_no_compression_on_old_firmware(dev, monkeypatch):
+    FakeSerial.proto = 2
+    try:
+        dev.ping()
+        dev.fs_write("f", text(20_000))
+        assert dev.ser.zwrites == 0
+        assert dev.fs_read("f", 20_000) == text(20_000)
+    finally:
+        FakeSerial.proto = 3
+
+
 def test_read_write_roundtrip_sizes(dev):
     for n in (0, 1, D.READ_CHUNK - 1, D.READ_CHUNK, D.READ_CHUNK + 1, 10_000):
         data = bytes((i * 7 + n) & 0xFF for i in range(n))
         dev.fs_write("f", data)
         assert bytes(FakeSerial.files["f"]) == data
         assert dev.fs_read("f") == data
+        assert dev.fs_read("f", n) == data
 
 
 def test_write_retries_lost_frame(dev):

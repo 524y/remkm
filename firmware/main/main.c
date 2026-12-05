@@ -10,12 +10,13 @@
 #include "proto.h"
 #include "storage.h"
 #include "usb_km.h"
+#include "zfs.h"
 
 static const char *TAG = "remkm";
 
 #define LINK_BAUD 4000000
 #define DISK_BYTES (4 * 1024 * 1024)
-#define FW_VERSION "0.5.0"
+#define FW_VERSION "0.6.0"
 
 static bool s_msc_enabled;
 
@@ -181,6 +182,37 @@ static void handle(uint8_t type, uint8_t seq, const uint8_t *p, size_t len)
         const uint8_t *data = z + 1;
         st = storage_write(name, off, data, len - (data - p));
         link_resp(seq, st, NULL, 0);
+        return;
+    }
+    case T_FS_WRITE_Z: { /* offset:u32 rawlen:u16 name 0x00 zdata */
+        if (len < 8) break;
+        uint32_t off;
+        uint16_t rawlen;
+        memcpy(&off, p, 4);
+        memcpy(&rawlen, &p[4], 2);
+        const uint8_t *z = memchr(&p[6], 0, len - 6);
+        if (!z) break;
+        char name[256];
+        size_t nl = z - &p[6];
+        if (nl >= sizeof(name)) break;
+        memcpy(name, &p[6], nl);
+        name[nl] = 0;
+        st = zfs_write(name, off, rawlen, z + 1, len - (z + 1 - p));
+        link_resp(seq, st, NULL, 0);
+        return;
+    }
+    case T_FS_READ_Z: { /* offset:u32 rawlen:u16 name */
+        if (len < 7) break;
+        uint32_t off;
+        uint16_t rawlen;
+        memcpy(&off, p, 4);
+        memcpy(&rawlen, &p[4], 2);
+        char name[256];
+        size_t nl = len - 6 < sizeof(name) - 1 ? len - 6 : sizeof(name) - 1;
+        memcpy(name, &p[6], nl);
+        name[nl] = 0;
+        st = zfs_read(name, off, rawlen, buf, sizeof(buf), &out);
+        link_resp(seq, st, buf, out);
         return;
     }
     case T_FS_DELETE: {

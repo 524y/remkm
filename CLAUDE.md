@@ -65,4 +65,6 @@ cd host && ../.venv/bin/python -m remkm.cli ping
 - UART の RX FIFO 割り込み閾値は 32 バイトに下げてある（既定 120/128 だと、FAT 処理中に次のフレームが届くと
   HW FIFO があふれる）。リンクは 4 Mbaud、ホストは最大 4 フレームを応答待ちせずに送る
 - ホスト側 `serial.read(n)` は n バイトか timeout まで待つ。受信ループは `read(1)` + `in_waiting` で読む
+- 圧縮転送（FS_*_Z）は ESP32-S3 ROM の miniz。`tdefl` はスタックを多く使うので link_rx のスタックは 16 KiB
+  （6 KiB ではスタックオーバーフローで再起動した）。ROM の tdefl は遅いので、デバイス側の圧縮（pull）は 4 倍以上縮むときだけ
 - VID/PID 303A:4A10（KM のみ）/ 303A:4A11（KM+ストレージ）は試作用の仮値

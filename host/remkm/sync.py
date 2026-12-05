@@ -144,11 +144,14 @@ class DeviceStore:
         self.dev = dev
 
     def list(self) -> dict[str, Meta]:
-        return {e.name: Meta(e.size, from_fat(e.mtime), None if e.mtime is None else (e.size, e.mtime))
-                for e in self.dev.fs_list() if e.name != MARKER}
+        out = {e.name: Meta(e.size, from_fat(e.mtime), None if e.mtime is None else (e.size, e.mtime))
+               for e in self.dev.fs_list() if e.name != MARKER}
+        self._sizes = {n: m.size for n, m in out.items()}
+        return out
 
     def read(self, name: str) -> bytes:
-        return self.dev.fs_read(name)
+        # 一覧のサイズが分かれば、必要な範囲だけ（圧縮して）読む
+        return self.dev.fs_read(name, getattr(self, "_sizes", {}).get(name))
 
     def write(self, name: str, data: bytes, mtime: float | None = None) -> None:
         self.dev.fs_write(name, data)

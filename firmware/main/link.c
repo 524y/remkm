@@ -159,7 +159,7 @@ esp_err_t link_start(int baud, link_handler_t handler)
     ESP_ERROR_CHECK(uart_set_rx_full_threshold(LINK_UART, 32));
     ESP_ERROR_CHECK(uart_set_rx_timeout(LINK_UART, 4));
     esp_log_set_vprintf(log_vprintf);
-    xTaskCreatePinnedToCore(rx_task, "link_rx", 6144, NULL, 7, NULL, 0);
+    xTaskCreatePinnedToCore(rx_task, "link_rx", 16384, NULL, 7, NULL, 0); /* ROM の tdefl がスタックを多く使う */
     xTaskCreate(uart_evt_task, "link_evt", 3072, NULL, 5, NULL);
     return ESP_OK;
 }
