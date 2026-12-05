@@ -15,7 +15,7 @@ static const char *TAG = "remkm";
 
 #define LINK_BAUD 2000000
 #define DISK_BYTES (4 * 1024 * 1024)
-#define FW_VERSION "0.3.0"
+#define FW_VERSION "0.4.0"
 
 static bool s_msc_enabled;
 
@@ -134,10 +134,24 @@ static void handle(uint8_t type, uint8_t seq, const uint8_t *p, size_t len)
             link_resp(seq, err == ESP_OK ? ST_OK : ST_ERR, NULL, 0);
         }
         return;
-    case T_FS_LIST:
-        st = storage_list(buf, sizeof(buf), &out);
+    case T_FS_LIST: {
+        uint16_t start = 0;
+        if (len >= 2) memcpy(&start, p, 2);
+        st = storage_list(start, buf, FRAME_MAX_PAYLOAD_RESP, &out);
         link_resp(seq, st, buf, out);
         return;
+    }
+    case T_FS_UTIME: {
+        if (len < 5) break;
+        uint32_t mt;
+        memcpy(&mt, p, 4);
+        char name[256];
+        size_t nl = len - 4 < sizeof(name) - 1 ? len - 4 : sizeof(name) - 1;
+        memcpy(name, &p[4], nl);
+        name[nl] = 0;
+        link_resp(seq, storage_utime(name, mt), NULL, 0);
+        return;
+    }
     case T_FS_READ: {
         if (len < 7) break;
         uint32_t off;

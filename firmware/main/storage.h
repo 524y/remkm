@@ -19,7 +19,10 @@ esp_err_t storage_set_owner(media_owner_t owner);
 
 /* owner == LOCAL のときのみ。戻り値は ST_* */
 int storage_format(void);
-int storage_list(uint8_t *out, size_t max, size_t *out_len);
+/* start 番目のエントリから入るだけ。out[0] = 続きがあれば 1 */
+int storage_list(uint16_t start, uint8_t *out, size_t max, size_t *out_len);
 int storage_read(const char *name, uint32_t offset, uint8_t *out, size_t max, size_t *out_len);
 int storage_write(const char *name, uint32_t offset, const uint8_t *data, size_t len);
 int storage_delete(const char *name);
+/* mtime は FAT に入れる日時（ローカル時刻を UTC とみなした epoch 秒） */
+int storage_utime(const char *name, uint32_t mtime);

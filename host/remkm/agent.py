@@ -73,7 +73,6 @@ class StorageFollower:
         self.agent = agent
         self.directory = directory
         self.target: bool | None = None  # True=remote
-        self.storage_unchanged = False   # 前回同期後 media が remote になっていない
         self.cv = threading.Condition()
         self.busy = False
         self.stopping = False
@@ -84,10 +83,6 @@ class StorageFollower:
         with self.cv:
             self.target = remote
             self.cv.notify_all()
-
-    def media_changed(self, remote: bool) -> None:
-        if remote:
-            self.storage_unchanged = False
 
     def stop(self, timeout: float = 60.0) -> None:
         with self.cv:
@@ -122,15 +117,13 @@ class StorageFollower:
         t0 = time.monotonic()
         dev.media(False)  # remote 中は FS を触れない。リモート側からは「メディアなし」になる
         res = sync.reconcile(sync.DeviceStore(dev), sync.LocalStore(self.directory),
-                             prefer="local" if remote else "storage",
-                             storage_unchanged=self.storage_unchanged)
-        self.storage_unchanged = True
+                             prefer="local" if remote else "storage")
         dt = time.monotonic() - t0
         if res.changed() or res.conflicts or not res.trusted:
             extra = "" if res.trusted else "（ストレージが初期化されていたので削除は反映せず）"
             notify(f"ストレージ同期: {res.summary()}{extra} {dt:.1f}s")
         elif self.agent.args.verbose:
-            print(f"storage sync: 変更なし {dt:.1f}s", flush=True)
+            print(f"storage sync: 変更なし {dt:.1f}s（読んだファイル {res.reads}）", flush=True)
         for name in res.skipped:
             print(f"storage sync: 対象外 {name!r}（サブディレクトリ / FAT に置けない名前）", flush=True)
         with self.cv:
@@ -138,7 +131,6 @@ class StorageFollower:
                 return  # 同期中に逆向きの切替が来た。次の _apply に任せる
         if remote:
             dev.media(True)
-            self.storage_unchanged = False
 
 
 class Agent:
@@ -194,8 +186,6 @@ class Agent:
         if ftype == P.EVENT_USB and len(payload) >= 2 and self.args.verbose:
             print(f"remote usb: mounted={payload[0]} suspended={payload[1]}")
         elif ftype == P.EVENT_MEDIA and payload:
-            if self.storage:
-                self.storage.media_changed(bool(payload[0]))
             notify("ストレージ: " + ("リモート PC に提示中" if payload[0] else "ローカル側（ESP32）で使用中"))
 
     def send(self, fn, *a) -> None:

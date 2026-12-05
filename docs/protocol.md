@@ -1,4 +1,4 @@
-# remkm シリアルプロトコル v1
+# remkm シリアルプロトコル v2
 
 ローカル PC ⇔ ESP32-S3（UART0 / CH343 経由）の通信仕様。言語非依存。
 
@@ -35,11 +35,12 @@ body = type:u8  seq:u8  payload[0..1024]  crc16:u16le
 | 0x06 | CONSUMER | usage1:u16, usage2:u16（HID Consumer Page 0x0C。0=なし。押下中の状態を送る） | なし |
 | 0x10 | MSC_ENABLE | enable:u8（0/1）。NVS に保存し USB を再列挙する | RESP |
 | 0x11 | MEDIA | owner:u8（0=local: リモートには「メディアなし」、1=remote: リモートに提示） | RESP |
-| 0x20 | FS_LIST | なし（ルートのみ） | RESP + entries |
+| 0x20 | FS_LIST | start:u16（省略時 0。何番目のエントリから返すか。ルートのみ） | RESP + entries |
 | 0x21 | FS_READ | offset:u32, maxlen:u16, name:utf8 | RESP + data |
 | 0x22 | FS_WRITE | offset:u32, name:utf8 の後に 0x00、data（offset=0 で新規作成・切り詰め） | RESP |
 | 0x23 | FS_DELETE | name:utf8 | RESP |
 | 0x24 | FS_FORMAT | なし | RESP |
+| 0x25 | FS_UTIME | mtime:u32, name:utf8（FAT の更新日時を設定。mtime は下記の FAT 日時） | RESP |
 
 FS_* は media owner = local のときのみ受け付ける（remote 中は `BUSY`）。
 
@@ -73,7 +74,14 @@ proto_ver:u8  usb_mounted:u8  leds:u8  msc_enabled:u8  media_owner:u8  disk_kib:
 
 ### FS_LIST 応答 data
 
-エントリの繰り返し: `size:u32  name_len:u8  name:utf8`
+```
+more:u8  { size:u32  mtime:u32  name_len:u8  name:utf8 }...
+```
+
+- 応答に入りきらないときは `more=1`。ホストは `start` を受け取った件数だけ進めて再要求する
+- `mtime`（FS_UTIME も同じ）: FAT の日時（タイムゾーンを持たないローカル時刻）を UTC とみなした epoch 秒。
+  2 秒単位。ホストは自分のタイムゾーンで実時刻と変換する（リモート PC も同じタイムゾーンである前提）
+- v1 との違い: FS_LIST の `more` と `mtime`、FS_UTIME を追加
 
 ## 安全機構
 

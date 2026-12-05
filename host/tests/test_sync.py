@@ -1,27 +1,42 @@
 import os
+import time
 
 import pytest
 
 from remkm import sync as S
+from remkm.device import FsEntry
 
 
 class FakeStorage:
     """DeviceStore 互換のメモリ上ストレージ。"""
 
-    def __init__(self, files=None, marker=None):
-        self.files = dict(files or {})
+    """stamp は (サイズ, 書き込み番号)。stamps=False で v1 ファーム相当（stamp なし）。"""
+
+    def __init__(self, files=None, marker=None, stamps=True):
+        self.files = {}
+        self.ver: dict[str, int] = {}
+        self.mtimes: dict[str, float] = {}
+        self.n = 0
+        self.stamps = stamps
+        for k, v in (files or {}).items():
+            self.write(k, v)
         self.marker = marker
         self.reads: list[str] = []
 
     def list(self):
-        return {n: len(d) for n, d in self.files.items()}
+        return {n: S.Meta(len(d), self.mtimes.get(n), (len(d), self.ver[n]) if self.stamps else None)
+                for n, d in self.files.items()}
 
     def read(self, name):
         self.reads.append(name)
         return self.files[name]
 
-    def write(self, name, data):
+    def write(self, name, data, mtime=None):
+        self.n += 1
         self.files[name] = data
+        self.ver[name] = self.n
+        if mtime is not None:
+            self.mtimes[name] = mtime
 
     def delete(self, name):
         del self.files[name]
@@ -34,9 +49,10 @@ class FakeStorage:
 
 
 class FakeDevice:
-    def __init__(self, files, owner=1):
+    def __init__(self, files, owner=1, mtime=None):
         self.files = dict(files)
         self.owner = owner
+        self.mtime = mtime
         self.media_calls: list[bool] = []
 
     def ping(self):
@@ -48,7 +64,7 @@ class FakeDevice:
 
     def fs_list(self):
         assert self.owner == 0, "remote 中に FS を使った"
-        return [(n, len(d)) for n, d in self.files.items()]
+        return [FsEntry(n, len(d), self.mtime) for n, d in self.files.items()]
 
     def fs_read(self, name):
         assert self.owner == 0
@@ -144,7 +160,7 @@ def test_deletions_and_changes_propagate(tmp_path):
     S.reconcile(st, loc, prefer="local")
     # リモートで a を削除・b を変更、手元で c を削除
     del st.files["a"]
-    st.files["b"] = b"2"
+    st.write("b", b"2")
     os.unlink(tmp_path / "c")
     res = S.reconcile(st, loc, prefer="storage")
     assert res.trusted
@@ -168,7 +184,7 @@ def test_conflict_keeps_both(tmp_path):
     write(tmp_path, "doc.txt", b"base")
     st = FakeStorage()
     S.reconcile(st, loc, prefer="local")
-    st.files["doc.txt"] = b"remote"
+    st.write("doc.txt", b"remote")
     write(tmp_path, "doc.txt", b"local")
     res = S.reconcile(st, loc, prefer="storage")
     (cname,) = res.conflicts
@@ -176,15 +192,69 @@ def test_conflict_keeps_both(tmp_path):
     assert local_files(tmp_path) == st.files == {"doc.txt": b"remote", cname: b"local"}
 
 
-def test_storage_unchanged_skips_reads(tmp_path):
+def test_unchanged_files_are_not_read(tmp_path):
     loc = S.LocalStore(str(tmp_path))
     write(tmp_path, "big", b"x" * 5000)
+    write(tmp_path, "b", b"b")
     st = FakeStorage()
     S.reconcile(st, loc, prefer="local")
     write(tmp_path, "new", b"n")
     st.reads.clear()
-    res = S.reconcile(st, loc, prefer="local", storage_unchanged=True)
-    assert st.reads == [] and res.to_storage == ["new"]
+    res = S.reconcile(st, loc, prefer="storage")
+    assert st.reads == [] and res.reads == 0 and res.to_storage == ["new"]
+    # 同じサイズでも stamp が変われば読む
+    st.write("b", b"B")
+    st.reads.clear()
+    res = S.reconcile(st, loc, prefer="storage")
+    assert st.reads == ["b"] and res.to_local == ["b"]
+    assert open(tmp_path / "b", "rb").read() == b"B"
+
+
+def test_local_change_same_size_detected(tmp_path):
+    loc = S.LocalStore(str(tmp_path))
+    write(tmp_path, "a", b"1")
+    st = FakeStorage()
+    S.reconcile(st, loc, prefer="local")
+    os.unlink(tmp_path / "a")
+    write(tmp_path, "a", b"2")  # 同じサイズ・別 inode
+    res = S.reconcile(st, loc, prefer="local")
+    assert res.to_storage == ["a"] and st.files["a"] == b"2"
+
+
+def test_without_stamps_always_reads(tmp_path):
+    loc = S.LocalStore(str(tmp_path))
+    write(tmp_path, "a", b"1")
+    st = FakeStorage(stamps=False)
+    S.reconcile(st, loc, prefer="local")
+    st.reads.clear()
+    res = S.reconcile(st, loc, prefer="storage")
+    assert st.reads == ["a"] and not res.changed()
+
+
+def test_mtime_is_carried_both_ways(tmp_path):
+    loc = S.LocalStore(str(tmp_path))
+    write(tmp_path, "a", b"1")
+    os.utime(tmp_path / "a", (1_700_000_000, 1_700_000_000))
+    st = FakeStorage()
+    S.reconcile(st, loc, prefer="local")
+    assert st.mtimes["a"] == 1_700_000_000
+    st.write("b", b"2", mtime=1_600_000_000)
+    S.reconcile(st, loc, prefer="storage")
+    assert os.stat(tmp_path / "b").st_mtime == 1_600_000_000
+
+
+def test_pull_sets_mtime_from_storage(tmp_path):
+    raw = S.to_fat(1_700_000_001)
+    S.pull(FakeDevice({"a": b"1"}, owner=0, mtime=raw), str(tmp_path))
+    assert os.stat(tmp_path / "a").st_mtime == S.from_fat(raw)
+
+
+def test_fat_time_roundtrip():
+    t = 1_733_000_000  # 偶数秒
+    assert S.from_fat(S.to_fat(t)) == t
+    assert S.to_fat(0) is None and S.from_fat(0) is None and S.from_fat(None) is None
+    # FAT 日時はローカル時刻をそのまま UTC として持つ
+    assert time.gmtime(S.to_fat(t))[:6] == time.localtime(t)[:6]
 
 
 def test_local_names_not_allowed_on_fat_are_skipped(tmp_path):

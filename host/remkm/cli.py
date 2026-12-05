@@ -73,8 +73,10 @@ def main(argv=None) -> int:
         elif a.cmd == "media":
             dev.media(a.owner == "remote")
         elif a.cmd == "ls":
-            for name, size in dev.fs_list():
-                print(f"{size:>10}  {name}")
+            for ent in dev.fs_list():
+                t = sync.from_fat(ent.mtime)
+                ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t)) if t else "-" * 19
+                print(f"{ent.size:>10}  {ts}  {ent.name}")
         elif a.cmd == "put":
             with open(a.file, "rb") as f:
                 dev.fs_write(a.name or os.path.basename(a.file), f.read())

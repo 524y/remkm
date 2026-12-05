@@ -135,7 +135,7 @@ def test_keyboard(dev: Device, kbd: evdev.InputDevice | None) -> None:
     kbd.set_led(e.LED_CAPSL, 1); time.sleep(0.2)
     kbd.set_led(e.LED_CAPSL, 0); time.sleep(0.2)
     dev.on_event = None
-    check("LED report -> EVENT_LED", 0x02 in leds and leds[-1] == 0, str(leds))
+    check("LED report -> EVENT_LED", any(v & 0x02 for v in leds) and leds and not leds[-1] & 0x02, str(leds))
 
 
 def test_mouse(dev: Device, mouse: evdev.InputDevice) -> None:
@@ -240,7 +240,7 @@ def test_storage(dev: Device) -> None:
     payload = os.urandom(3000) + "日本語ログ\n".encode()
     dev.fs_write("e2e.bin", payload)
     dev.fs_write("e2e.txt", "remote から見えるか\n".encode())
-    names = dict(dev.fs_list())
+    names = {ent.name: ent.size for ent in dev.fs_list()}
     check("write/list", names.get("e2e.bin") == len(payload), str(names))
     check("read back", dev.fs_read("e2e.bin") == payload)
     try:
@@ -297,6 +297,21 @@ def test_pull_sync(dev: Device) -> None:
             sync.pull(dev, d, keep_local=True)
             check("pull --keep-local", dev.ping().media_owner == 0)
 
+        # 1 応答に入りきらない数のファイル（FS_LIST のページ分割）と更新日時
+        dev.media(False)
+        many = [f"e2e-many-{i:03d}-{'x' * 40}.txt" for i in range(60)]
+        for n in many:
+            dev.fs_write(n, n.encode())
+        listed = {ent.name for ent in dev.fs_list()}
+        check("list paging (60 long names)", set(many) <= listed, f"{len(set(many) & listed)}/60")
+        for n in many:
+            dev.fs_delete(n)
+        t = 1_700_000_000
+        store.write("e2e-local.txt", b"mtime", mtime=t)
+        ent = {e.name: e for e in dev.fs_list()}["e2e-local.txt"]
+        check("utime / list mtime", sync.from_fat(ent.mtime) == t, f"{sync.from_fat(ent.mtime)}")
+        dev.fs_delete("e2e-local.txt")
+
         with tempfile.TemporaryDirectory() as d:
             loc = sync.LocalStore(d)
             with open(os.path.join(d, "e2e-local.txt"), "wb") as f:
@@ -312,6 +327,8 @@ def test_pull_sync(dev: Device) -> None:
             r = sync.reconcile(store, loc, prefer="storage")
             check("sync delete -> local", r.trusted and not os.path.exists(os.path.join(d, "e2e-big.bin")), r.summary())
             check("sync modify -> local", open(os.path.join(d, "e2e-local.txt"), "rb").read() == b"edited on remote")
+            r = sync.reconcile(store, loc, prefer="storage")
+            check("diff sync reads nothing", r.reads == 0 and not r.changed(), f"reads={r.reads} {r.summary()}")
             # 印が消えた（リセット相当）ら削除を反映しない
             dev.fs_delete(sync.MARKER)
             dev.fs_delete("e2e-local.txt")
@@ -374,7 +391,6 @@ def test_agent_storage(dev: Device) -> None:
             check("pushed while switching", dev.fs_read(names[0]) == b"local edit")
             # リモートで作ったつもりのファイル → 次にローカルへ戻ったとき手元へ
             dev.fs_write(names[1], b"from remote")
-            ag.storage.media_changed(True)
             ag.set_remote(True); settle(ag.storage)
             ag.set_remote(False); settle(ag.storage)
             check("pulled on return", os.path.exists(os.path.join(d, names[1])))

@@ -9,6 +9,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <utime.h>
 #include "esp_blockdev/memory.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -139,10 +140,12 @@ int storage_format(void)
     return err == ESP_OK ? ST_OK : ST_ERR;
 }
 
-int storage_list(uint8_t *out, size_t max, size_t *out_len)
+int storage_list(uint16_t start, uint8_t *out, size_t max, size_t *out_len)
 {
     BEGIN_LOCAL();
-    size_t o = 0;
+    size_t o = 1;
+    out[0] = 0;
+    unsigned idx = 0;
     int st = ST_OK;
     DIR *d = opendir(STORAGE_BASE_PATH);
     if (!d) {
@@ -155,16 +158,23 @@ int storage_list(uint8_t *out, size_t max, size_t *out_len)
                 continue;
             }
             size_t nl = strlen(e->d_name);
-            if (nl > 255 || o + 5 + nl > max) {
+            if (nl > 255 || idx++ < start) {
+                continue;
+            }
+            if (o + 9 + nl > max) {
+                out[0] = 1; /* 入りきらない。続きは start を進めて要求してもらう */
                 break;
             }
             struct stat stt;
             snprintf(path, sizeof(path), STORAGE_BASE_PATH "/%s", e->d_name);
-            uint32_t sz = stat(path, &stt) == 0 ? (uint32_t)stt.st_size : 0;
+            bool ok = stat(path, &stt) == 0;
+            uint32_t sz = ok ? (uint32_t)stt.st_size : 0;
+            uint32_t mt = ok ? (uint32_t)stt.st_mtime : 0;
             memcpy(out + o, &sz, 4);
-            out[o + 4] = (uint8_t)nl;
-            memcpy(out + o + 5, e->d_name, nl);
-            o += 5 + nl;
+            memcpy(out + o + 4, &mt, 4);
+            out[o + 8] = (uint8_t)nl;
+            memcpy(out + o + 9, e->d_name, nl);
+            o += 9 + nl;
         }
         closedir(d);
     }
@@ -225,6 +235,18 @@ int storage_delete(const char *name)
     char path[300];
     snprintf(path, sizeof(path), STORAGE_BASE_PATH "/%s", name);
     int st = unlink(path) == 0 ? ST_OK : errno_to_status(errno);
+    END_LOCAL();
+    return st;
+}
+
+int storage_utime(const char *name, uint32_t mtime)
+{
+    if (!valid_name(name)) return ST_BAD_REQUEST;
+    BEGIN_LOCAL();
+    char path[300];
+    snprintf(path, sizeof(path), STORAGE_BASE_PATH "/%s", name);
+    struct utimbuf t = {.actime = (time_t)mtime, .modtime = (time_t)mtime};
+    int st = utime(path, &t) == 0 ? ST_OK : errno_to_status(errno);
     END_LOCAL();
     return st;
 }

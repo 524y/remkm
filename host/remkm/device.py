@@ -8,6 +8,7 @@ import struct
 import threading
 import time
 from dataclasses import dataclass
+from typing import NamedTuple
 
 import serial
 
@@ -39,6 +40,12 @@ class Status:
     fw_ver: str
 
 
+class FsEntry(NamedTuple):
+    name: str
+    size: int
+    mtime: int | None  # FAT 日時（ローカル時刻を UTC とみなした epoch 秒）。v1 ファームでは None
+
+
 class Device:
     def __init__(self, port: str | None = None, baud: int = DEFAULT_BAUD, on_log=None, on_event=None):
         self.port_name = port or find_port()
@@ -60,6 +67,7 @@ class Device:
         self.on_log = on_log
         self.on_event = on_event
         self.leds = 0
+        self.proto_ver: int | None = None
         self._stop = False
         self._thread = threading.Thread(target=self._rx_loop, daemon=True)
         self._thread.start()
@@ -159,6 +167,7 @@ class Device:
     def ping(self) -> Status:
         d = self.request(P.PING)
         ver, mounted, leds, msc, owner = d[:5]
+        self.proto_ver = ver
         (kib,) = struct.unpack("<I", d[5:9])
         return Status(ver, bool(mounted), leds, bool(msc), owner, kib, d[9:].decode(errors="replace"))
 
@@ -169,15 +178,33 @@ class Device:
         self.request(P.MEDIA, bytes([1 if remote else 0]))
 
     # --- files (media owner = local のときのみ) -------------------------
-    def fs_list(self) -> list[tuple[str, int]]:
-        d = self.request(P.FS_LIST)
-        out, i = [], 0
-        while i < len(d):
-            size, nlen = struct.unpack("<IB", d[i:i + 5])
-            i += 5
-            out.append((d[i:i + nlen].decode(errors="replace"), size))
-            i += nlen
-        return out
+    def fs_list(self) -> list[FsEntry]:
+        if self.proto_ver is None:
+            self.ping()
+        if self.proto_ver < 2:  # 旧形式: size, name_len, name（1 KiB で切り詰められる）
+            d = self.request(P.FS_LIST)
+            out, i = [], 0
+            while i < len(d):
+                size, nlen = struct.unpack("<IB", d[i:i + 5])
+                out.append(FsEntry(d[i + 5:i + 5 + nlen].decode(errors="replace"), size, None))
+                i += 5 + nlen
+            return out
+        out: list[FsEntry] = []
+        while True:
+            d = self.request(P.FS_LIST, struct.pack("<H", len(out)))
+            more, i, n0 = d[0], 1, len(out)
+            while i < len(d):
+                size, mtime, nlen = struct.unpack("<IIB", d[i:i + 9])
+                out.append(FsEntry(d[i + 9:i + 9 + nlen].decode(errors="replace"), size, mtime))
+                i += 9 + nlen
+            if not more:
+                return out
+            if len(out) == n0:
+                raise DeviceError("FS_LIST が進まない")
+
+    def fs_utime(self, name: str, mtime: int) -> None:
+        """FAT の更新日時を設定する（v2 以降。mtime は FsEntry.mtime と同じ表現）。"""
+        self.request(P.FS_UTIME, struct.pack("<I", mtime) + name.encode())
 
     def fs_read(self, name: str) -> bytes:
         data = bytearray()
