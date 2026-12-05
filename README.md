@@ -13,6 +13,8 @@ ESP32-S3 はリモート PC からは普通の USB キーボード／マウス�
 | パス | 内容 |
 |---|---|
 | `docs/protocol.md` | シリアルプロトコル仕様 |
+| `docs/TODO.md` | 残作業 |
+| `CLAUDE.md` | 開発メモ（コマンド・決まり・落とし穴） |
 | `firmware/` | ESP-IDF v6.1 ファームウェア（esp_tinyusb） |
 | `host/remkm/agent.py` | 手元アプリ（入力の横取り・転送・ホットキー切替） |
 | `host/remkm/cli.py` | 確認用 CLI（ping / 文字入力 / ストレージ操作 等） |
