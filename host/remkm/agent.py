@@ -7,6 +7,10 @@
   python -m remkm.agent --hotkey rightctrl
 
 ホットキー（既定: 右 Ctrl のダブルタップ）でモード切替。Ctrl+C で終了（独占は自動で解除される）。
+
+ストレージ（MSC）が有効なら、ストレージはキーボードの操作先についていく（--no-sync で無効）:
+  ローカルへ戻る → media local にして、ストレージと手元ディレクトリを同期（衝突時はストレージ優先）
+  リモートへ移る → 同期（衝突時は手元優先）してから media remote
 """
 
 from __future__ import annotations
@@ -26,6 +30,7 @@ from evdev import ecodes as e
 
 from . import keymap
 from . import protocol as P
+from . import sync
 from .device import Device, DeviceError
 from .translate import (HotkeyDetector, KeyboardState, PointerTranslator, SharedButtons, TouchpadTranslator)
 
@@ -58,6 +63,84 @@ def notify(msg: str) -> None:
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+class StorageFollower:
+    """ストレージをキーボードの操作先に合わせて切り替え、手元ディレクトリと同期する（別スレッド）。
+
+    切替が続いても最新の向きだけを処理する。同期中もキー入力は通常どおり送れる。
+    """
+
+    def __init__(self, agent: "Agent", directory: str):
+        self.agent = agent
+        self.directory = directory
+        self.target: bool | None = None  # True=remote
+        self.storage_unchanged = False   # 前回同期後 media が remote になっていない
+        self.cv = threading.Condition()
+        self.busy = False
+        self.stopping = False
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+
+    def request(self, remote: bool) -> None:
+        with self.cv:
+            self.target = remote
+            self.cv.notify_all()
+
+    def media_changed(self, remote: bool) -> None:
+        if remote:
+            self.storage_unchanged = False
+
+    def stop(self, timeout: float = 60.0) -> None:
+        with self.cv:
+            self.stopping = True
+            self.target = None
+            self.cv.notify_all()
+            if self.busy:
+                print("ストレージの同期が終わるのを待っています…（もう一度 Ctrl+C で中断）", flush=True)
+        self.thread.join(timeout)
+
+    def _loop(self) -> None:
+        while True:
+            with self.cv:
+                while self.target is None and not self.stopping:
+                    self.cv.wait()
+                if self.stopping:
+                    return
+                remote, self.target = self.target, None
+                self.busy = True
+            try:
+                self._apply(remote)
+            except Exception as ex:  # noqa: BLE001
+                notify(f"ストレージ同期に失敗: {ex}")
+            finally:
+                with self.cv:
+                    self.busy = False
+
+    def _apply(self, remote: bool) -> None:
+        dev = self.agent.dev
+        if dev is None:
+            return
+        t0 = time.monotonic()
+        dev.media(False)  # remote 中は FS を触れない。リモート側からは「メディアなし」になる
+        res = sync.reconcile(sync.DeviceStore(dev), sync.LocalStore(self.directory),
+                             prefer="local" if remote else "storage",
+                             storage_unchanged=self.storage_unchanged)
+        self.storage_unchanged = True
+        dt = time.monotonic() - t0
+        if res.changed() or res.conflicts or not res.trusted:
+            extra = "" if res.trusted else "（ストレージが初期化されていたので削除は反映せず）"
+            notify(f"ストレージ同期: {res.summary()}{extra} {dt:.1f}s")
+        elif self.agent.args.verbose:
+            print(f"storage sync: 変更なし {dt:.1f}s", flush=True)
+        for name in res.skipped:
+            print(f"storage sync: 対象外 {name!r}（サブディレクトリ / FAT に置けない名前）", flush=True)
+        with self.cv:
+            if self.target is not None and self.target != remote:
+                return  # 同期中に逆向きの切替が来た。次の _apply に任せる
+        if remote:
+            dev.media(True)
+            self.storage_unchanged = False
+
+
 class Agent:
     def __init__(self, args):
         self.args = args
@@ -71,6 +154,7 @@ class Agent:
         self.lock = threading.RLock()
         self.last_sent = 0.0
         self.stop = False
+        self.storage: StorageFollower | None = None
 
     # --- device ---------------------------------------------------------
     def ensure_device(self) -> bool:
@@ -82,6 +166,11 @@ class Agent:
             st = self.dev.ping()
             print(f"connected: {self.dev.port_name} fw={st.fw_ver} usb_mounted={st.usb_mounted} "
                   f"msc={st.msc_enabled}", flush=True)
+            if st.msc_enabled and not self.args.no_sync and self.storage is None:
+                self.storage = StorageFollower(self, self.args.sync_dir)
+                print(f"storage: キーボードの操作先に連動（手元: {self.args.sync_dir}）", flush=True)
+            if self.storage:
+                self.storage.request(self.remote)
             return True
         except Exception as ex:  # noqa: BLE001
             if self.dev:
@@ -105,6 +194,8 @@ class Agent:
         if ftype == P.EVENT_USB and len(payload) >= 2 and self.args.verbose:
             print(f"remote usb: mounted={payload[0]} suspended={payload[1]}")
         elif ftype == P.EVENT_MEDIA and payload:
+            if self.storage:
+                self.storage.media_changed(bool(payload[0]))
             notify("ストレージ: " + ("リモート PC に提示中" if payload[0] else "ローカル側（ESP32）で使用中"))
 
     def send(self, fn, *a) -> None:
@@ -192,6 +283,8 @@ class Agent:
                 for path in self.inputs:
                     self.grab(path)
                 notify("▶ リモート PC を操作中" + (f"（{reason}）" if reason else ""))
+                if self.storage:
+                    self.storage.request(True)
             else:
                 self.remote = False
                 self.ungrab_all()
@@ -203,6 +296,8 @@ class Agent:
                     except (OSError, DeviceError):
                         pass
                 notify("◀ ローカル PC に戻りました" + (f"（{reason}）" if reason else ""))
+                if self.storage and not self.stop:
+                    self.storage.request(False)
 
     # --- Sink for translators --------------------------------------------
     def kbd_send(self) -> None:
@@ -269,6 +364,8 @@ class Agent:
 
     def shutdown(self) -> None:
         self.stop = True
+        if self.storage:
+            self.storage.stop()
         if self.remote:
             self.set_remote(False, reason="終了")
         self.ungrab_all()
@@ -276,7 +373,7 @@ class Agent:
             self.dev.close()
 
 
-def main(argv=None) -> int:
+def parse_args(argv=None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(prog="remkm-agent")
     ap.add_argument("--port")
     ap.add_argument("--hotkey", default="rightctrl", help="ダブルタップで切替えるキー（evdev 名, 例: rightctrl, scrolllock）")
@@ -290,9 +387,16 @@ def main(argv=None) -> int:
     ap.add_argument("--stick-scroll-units", type=float, default=12.0,
                     help="TrackPoint スクロール 1 段あたりの移動量（小さいほど速い）")
     ap.add_argument("--only", action="append", help="この名前の入力デバイスだけ使う（複数指定可）")
+    ap.add_argument("--sync-dir", default=sync.default_dir(),
+                    help="ストレージと同期する手元ディレクトリ（既定: $REMKM_DIR か ~/remkm-storage）")
+    ap.add_argument("--no-sync", action="store_true",
+                    help="ストレージを操作先に連動させない（media は remkm.cli media で手動切替）")
     ap.add_argument("-v", "--verbose", action="store_true")
-    args = ap.parse_args(argv)
+    return ap.parse_args(argv)
 
+
+def main(argv=None) -> int:
+    args = parse_args(argv)
     agent = Agent(args)
     signal.signal(signal.SIGTERM, lambda *_: setattr(agent, "stop", True))
     try:

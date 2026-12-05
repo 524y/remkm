@@ -334,6 +334,75 @@ def test_pull_sync(dev: Device) -> None:
         dev.media(True)
 
 
+def test_agent_storage(dev: Device) -> None:
+    """手元アプリの連動同期（入力デバイスは掴まず、モード切替だけ行う）。"""
+    print("[agent storage follower]")
+    if not dev.ping().msc_enabled:
+        check("msc enabled", False, "MSC が無効")
+        return
+    from remkm import agent as A
+    A.notify = lambda msg: print(f"  note  {msg}")  # デスクトップ通知を出さない
+
+    def settle(f, timeout=60.0):
+        end = time.time() + timeout
+        while time.time() < end:
+            with f.cv:
+                if not f.busy and f.target is None:
+                    return True
+            time.sleep(0.05)
+        return False
+
+    dev.media(False)
+    store = sync.DeviceStore(dev)
+    marker0 = store.read_marker()
+    names = ("e2e-agent.txt", "e2e-agent2.txt")
+    with tempfile.TemporaryDirectory() as d:
+        ag = A.Agent(A.parse_args(["--sync-dir", d]))
+        ag.dev = dev
+        ag.storage = A.StorageFollower(ag, d)
+        try:
+            ag.storage.request(False)  # 起動時: ローカル
+            check("start: sync + media local", settle(ag.storage) and dev.ping().media_owner == 0)
+            with open(os.path.join(d, names[0]), "wb") as f:
+                f.write(b"local edit")
+            ag.set_remote(True)
+            ok = settle(ag.storage)
+            check("to remote: media remote", ok and dev.ping().media_owner == 1)
+            ag.set_remote(False)
+            ok = settle(ag.storage)
+            check("to local: media local", ok and dev.ping().media_owner == 0)
+            check("pushed while switching", dev.fs_read(names[0]) == b"local edit")
+            # リモートで作ったつもりのファイル → 次にローカルへ戻ったとき手元へ
+            dev.fs_write(names[1], b"from remote")
+            ag.storage.media_changed(True)
+            ag.set_remote(True); settle(ag.storage)
+            ag.set_remote(False); settle(ag.storage)
+            check("pulled on return", os.path.exists(os.path.join(d, names[1])))
+            # 素早い往復でも最後の向きにそろう
+            for _ in range(3):
+                ag.set_remote(True); ag.set_remote(False)
+            ag.set_remote(True)
+            check("rapid toggles end remote", settle(ag.storage) and dev.ping().media_owner == 1)
+            ag.set_remote(False)
+            settle(ag.storage)
+        finally:
+            ag.storage.stop()
+            dev.media(False)
+            for n in names:
+                try:
+                    dev.fs_delete(n)
+                except DeviceError:
+                    pass
+            if marker0:
+                store.write_marker(marker0)
+            else:
+                try:
+                    dev.fs_delete(sync.MARKER)
+                except DeviceError:
+                    pass
+            dev.media(True)
+
+
 def main() -> int:
     inputs = find_inputs()
     print("inputs:", {k: v.path for k, v in inputs.items()})
@@ -356,6 +425,7 @@ def main() -> int:
                 test_abs(dev, grabbed["abs"])
             test_storage(dev)
             test_pull_sync(dev)
+            test_agent_storage(dev)
             dev.release_all()
     finally:
         for d in grabbed.values():
