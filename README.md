@@ -59,6 +59,8 @@ python -m remkm.cli put app.log      # ローカル → ディスク
 python -m remkm.cli media remote     # リモート PC に USB ドライブとして提示
 # リモートで「取り出し」すると自動で local に戻る
 python -m remkm.cli get from_remote.log
+python -m remkm.cli pull [DIR]       # 全ファイルを DIR（既定 ~/remkm-storage、$REMKM_DIR で変更）へ上書きコピー。
+                                     # 一時的に media local にし、終わったら元が remote なら戻す（--keep-local で戻さない）
 python -m remkm.cli msc off|on       # ストレージ機能自体の ON/OFF（USB 再接続、PID が変わる）
 ```
 

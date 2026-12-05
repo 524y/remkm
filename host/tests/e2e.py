@@ -12,6 +12,7 @@ import os
 import select
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -21,6 +22,7 @@ import evdev  # noqa: E402
 from evdev import ecodes as e  # noqa: E402
 
 from remkm import keymap  # noqa: E402
+from remkm import sync  # noqa: E402
 from remkm.device import Device, DeviceError  # noqa: E402
 
 VID = 0x303A
@@ -268,6 +270,70 @@ def test_storage(dev: Device) -> None:
             print("  SKIP  remote raw read (権限なし: disk グループ外)")
 
 
+def test_pull_sync(dev: Device) -> None:
+    print("[pull / sync]")
+    if not dev.ping().msc_enabled:
+        check("msc enabled", False, "MSC が無効")
+        return
+    dev.media(False)
+    store = sync.DeviceStore(dev)
+    marker0 = store.read_marker()  # 利用者の同期状態を壊さないよう最後に戻す
+    big = os.urandom(1024 * 1024)
+    dev.fs_write("e2e-big.bin", big)
+    dev.fs_write("e2e-日本語.txt", "こんにちは\n".encode())
+    dev.media(True)
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "e2e-big.bin"), "wb") as f:
+                f.write(b"old")  # 上書きされること
+            t0 = time.monotonic()
+            res = sync.pull(dev, d)
+            dt = time.monotonic() - t0
+            got = open(os.path.join(d, "e2e-big.bin"), "rb").read()
+            check("pull overwrite", got == big)
+            check("pull utf-8 name", open(os.path.join(d, "e2e-日本語.txt"), "rb").read() == "こんにちは\n".encode())
+            check("pull restores remote", dev.ping().media_owner == 1)
+            print(f"  info  pull {res.nbytes / 1024:.0f} KiB in {dt:.1f}s ({res.nbytes / 1024 / dt:.0f} KiB/s)")
+            sync.pull(dev, d, keep_local=True)
+            check("pull --keep-local", dev.ping().media_owner == 0)
+
+        with tempfile.TemporaryDirectory() as d:
+            loc = sync.LocalStore(d)
+            with open(os.path.join(d, "e2e-local.txt"), "wb") as f:
+                f.write(b"from local")
+            dev.fs_write(sync.MARKER, b"e2e-unknown")
+            r = sync.reconcile(store, loc, prefer="local")
+            check("sync first (untrusted, union)", not r.trusted and "e2e-local.txt" in r.to_storage
+                  and "e2e-big.bin" in r.to_local, r.summary())
+            check("sync pushed", dev.fs_read("e2e-local.txt") == b"from local")
+            # ストレージ側で削除・変更（リモートでの操作の代わり）
+            dev.fs_delete("e2e-big.bin")
+            dev.fs_write("e2e-local.txt", b"edited on remote")
+            r = sync.reconcile(store, loc, prefer="storage")
+            check("sync delete -> local", r.trusted and not os.path.exists(os.path.join(d, "e2e-big.bin")), r.summary())
+            check("sync modify -> local", open(os.path.join(d, "e2e-local.txt"), "rb").read() == b"edited on remote")
+            # 印が消えた（リセット相当）ら削除を反映しない
+            dev.fs_delete(sync.MARKER)
+            dev.fs_delete("e2e-local.txt")
+            r = sync.reconcile(store, loc, prefer="storage")
+            check("sync after reset keeps local", not r.trusted and "e2e-local.txt" in r.to_storage, r.summary())
+    finally:
+        dev.media(False)
+        for n in ("e2e-big.bin", "e2e-日本語.txt", "e2e-local.txt"):
+            try:
+                dev.fs_delete(n)
+            except DeviceError:
+                pass
+        if marker0:
+            store.write_marker(marker0)
+        else:
+            try:
+                dev.fs_delete(sync.MARKER)
+            except DeviceError:
+                pass
+        dev.media(True)
+
+
 def main() -> int:
     inputs = find_inputs()
     print("inputs:", {k: v.path for k, v in inputs.items()})
@@ -289,6 +355,7 @@ def main() -> int:
             if "abs" in grabbed:
                 test_abs(dev, grabbed["abs"])
             test_storage(dev)
+            test_pull_sync(dev)
             dev.release_all()
     finally:
         for d in grabbed.values():

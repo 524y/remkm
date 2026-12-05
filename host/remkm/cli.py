@@ -7,6 +7,7 @@
   python -m remkm.cli abs 16384 16384
   python -m remkm.cli media local|remote
   python -m remkm.cli ls | put FILE [NAME] | get NAME [OUT] | rm NAME | format
+  python -m remkm.cli pull [DIR] [--keep-local]   # 全ファイルを DIR（既定 ~/remkm-storage）へ上書きコピー
   python -m remkm.cli msc on|off
   python -m remkm.cli log         # デバイスのログを表示し続ける
   python -m remkm.cli reset       # ESP32 をリセット（DTR パルス）
@@ -21,6 +22,7 @@ import time
 
 from .device import Device
 from . import keymap
+from . import sync
 
 
 def main(argv=None) -> int:
@@ -38,6 +40,9 @@ def main(argv=None) -> int:
     p = sub.add_parser("get"); p.add_argument("name"); p.add_argument("out", nargs="?")
     p = sub.add_parser("rm"); p.add_argument("name")
     sub.add_parser("format")
+    p = sub.add_parser("pull", help="ストレージの全ファイルを DIR へコピー（media を一時的に local にする）")
+    p.add_argument("dir", nargs="?", help=f"コピー先（既定: $REMKM_DIR か {sync.default_dir()}）")
+    p.add_argument("--keep-local", action="store_true", help="終わっても media を remote に戻さない")
     p = sub.add_parser("msc"); p.add_argument("state", choices=["on", "off"])
     sub.add_parser("log")
     sub.add_parser("reset")
@@ -82,6 +87,17 @@ def main(argv=None) -> int:
                 sys.stdout.buffer.write(data)
         elif a.cmd == "rm":
             dev.fs_delete(a.name)
+        elif a.cmd == "pull":
+            directory = a.dir or sync.default_dir()
+            t0 = time.monotonic()
+            res = sync.pull(dev, directory, keep_local=a.keep_local)
+            dt = time.monotonic() - t0
+            for name in res.copied:
+                print(name)
+            for name in res.skipped:
+                print(f"skip (不正な名前): {name!r}", file=sys.stderr)
+            print(f"{len(res.copied)} files, {res.nbytes} bytes -> {directory} "
+                  f"({dt:.1f}s, {res.nbytes / 1024 / max(dt, 1e-3):.0f} KiB/s)", file=sys.stderr)
         elif a.cmd == "format":
             dev.fs_format()
         elif a.cmd == "msc":
