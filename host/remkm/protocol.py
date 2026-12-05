@@ -44,28 +44,20 @@ def crc16(data: bytes) -> int:
 
 def cobs_encode(data: bytes) -> bytes:
     out = bytearray()
-    idx = 0
-    while True:
-        block = bytearray()
-        while idx < len(data) and data[idx] != 0 and len(block) < 254:
-            block.append(data[idx])
-            idx += 1
-        if idx < len(data) and data[idx] == 0:
+    block = bytearray()
+    for b in data:
+        if b == 0:
             out.append(len(block) + 1)
             out += block
-            idx += 1
-            if idx == len(data):
-                out.append(1)  # trailing zero
-                break
-        elif len(block) == 254:
-            out.append(255)
-            out += block
-            if idx == len(data):
-                break
+            block.clear()
         else:
-            out.append(len(block) + 1)
-            out += block
-            break
+            block.append(b)
+            if len(block) == 254:  # 0xFF ブロックは後ろに 0 を補わない
+                out.append(255)
+                out += block
+                block.clear()
+    out.append(len(block) + 1)
+    out += block
     return bytes(out)
 
 

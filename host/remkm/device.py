@@ -109,7 +109,10 @@ class Device:
     def _rx_loop(self) -> None:
         while not self._stop:
             try:
-                chunk = self.ser.read(4096)
+                # 1 バイト届くまで待ち、あとは届いている分だけ読む（read(4096) だと毎回 timeout まで待つ）
+                chunk = self.ser.read(1)
+                if chunk and self.ser.in_waiting:
+                    chunk += self.ser.read(self.ser.in_waiting)
             except (serial.SerialException, OSError):
                 break
             if not chunk:
