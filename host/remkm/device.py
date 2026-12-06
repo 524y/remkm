@@ -19,7 +19,7 @@ import serial
 from . import protocol as P
 
 DEFAULT_BAUD = 4_000_000
-LEGACY_BAUDS = (2_000_000,)  # fw 0.4.0 以前
+MIN_PROTO = 5  # 扱うファームの下限（fw 0.8.0、BLE 対応）。それより古いものは書き込み直してもらう
 CH343_ID_GLOB = "/dev/serial/by-id/usb-1a86_*"
 
 
@@ -88,7 +88,7 @@ class Status:
     media_owner: int  # 0=local, 1=remote
     disk_kib: int
     fw_ver: str
-    usb_mode: int = P.USB_KM_MSC  # P.USB_KM / USB_KM_MSC / USB_KM_MSC_CDC（v5 以前は msc_enabled から）
+    usb_mode: int = P.USB_KM_MSC  # P.USB_KM / USB_KM_MSC / USB_KM_MSC_CDC（v5 は msc_enabled から）
     cdc_dtr: bool = False         # リモートで CDC のポートが開かれている（v6 以降）
     # 項目を足すときは既定値付きでここに足し、parse_ping の v7 以降の分岐で読む
 
@@ -105,7 +105,7 @@ def parse_ping(d: bytes) -> Status:
         # 後ろに足した項目はここで d[11 + n:] から読む（短ければ既定値のまま）
     elif ver == 6:  # fw_ver が末尾で長さなし
         dtr, fw = bool(d[9]), d[10:]
-    else:  # v5 まで: usb_mode の位置は msc_enabled（0/1）、cdc_dtr なし
+    else:  # v5: usb_mode の位置は msc_enabled（0/1）、cdc_dtr なし
         mode, fw = (P.USB_KM_MSC if mode else P.USB_KM), d[9:]
     return Status(ver, bool(mounted), leds, mode != P.USB_KM, owner, kib, fw.decode(errors="replace"), mode, dtr)
 
@@ -113,7 +113,7 @@ def parse_ping(d: bytes) -> Status:
 class FsEntry(NamedTuple):
     name: str
     size: int
-    mtime: int | None  # FAT 日時（ローカル時刻を UTC とみなした epoch 秒）。v1 ファームでは None
+    mtime: int  # FAT 日時（ローカル時刻を UTC とみなした epoch 秒）
 
 
 @dataclass
@@ -173,20 +173,6 @@ class Device:
         self._stop = False
         self._thread = threading.Thread(target=self._rx_loop, daemon=True)
         self._thread.start()
-        if baud is None and self.link == "uart":
-            self._probe_baud()
-
-    def _probe_baud(self) -> None:
-        """既定の速度で応答がなければ旧ファームの速度を試す（どれもだめなら既定に戻す）。"""
-        for b in (DEFAULT_BAUD, *LEGACY_BAUDS):
-            self.ser.baudrate = b
-            for _ in range(2):
-                try:
-                    self.proto_ver = self.request(P.PING, timeout=0.3)[0]
-                    return
-                except DeviceError:
-                    pass
-        self.ser.baudrate = DEFAULT_BAUD
 
     # --- low level -------------------------------------------------------
     def close(self) -> None:
@@ -361,7 +347,7 @@ class Device:
         self.send(P.SYSTEM, bytes(u))
 
     def focus(self, target: int) -> None:
-        """基板 LED の表示用に操作先を知らせる（P.FOCUS_LOCAL / FOCUS_REMOTE / FOCUS_NONE）。v3 以前のファームは無視する。"""
+        """基板 LED の表示用に操作先を知らせる（P.FOCUS_LOCAL / FOCUS_REMOTE / FOCUS_NONE）。"""
         self.send(P.FOCUS, bytes([target]))
 
     def release_all(self) -> None:
@@ -370,16 +356,13 @@ class Device:
     # --- control ---------------------------------------------------------
     def ping(self) -> Status:
         st = parse_ping(self.request(P.PING))
+        if st.proto_ver < MIN_PROTO:
+            raise DeviceError(f"ESP32 のファームが古すぎます（fw {st.fw_ver}、プロトコル v{st.proto_ver}。"
+                              f"v{MIN_PROTO} 以降が必要）。firmware/ を書き込み直してください")
         self.proto_ver = st.proto_ver
         if st.proto_ver >= 6:
             self.cdc_dtr = st.cdc_dtr
         return st
-
-    def _proto(self) -> int:
-        """ファームのプロトコルの版（まだ知らなければ PING で調べる）。版による違いはこのクラスの中で扱う。"""
-        if self.proto_ver is None:
-            self.ping()
-        return self.proto_ver
 
     def msc_enable(self, enable: bool) -> None:
         self.set_usb_mode(P.USB_KM_MSC if enable else P.USB_KM)
@@ -432,14 +415,6 @@ class Device:
 
     # --- files (media owner = local のときのみ) -------------------------
     def fs_list(self) -> list[FsEntry]:
-        if self._proto() < 2:  # 旧形式: size, name_len, name（1 KiB で切り詰められる）
-            d = self.request(P.FS_LIST)
-            out, i = [], 0
-            while i < len(d):
-                size, nlen = struct.unpack("<IB", d[i:i + 5])
-                out.append(FsEntry(d[i + 5:i + 5 + nlen].decode(errors="replace"), size, None))
-                i += 5 + nlen
-            return out
         out: list[FsEntry] = []
         while True:
             d = self.request(P.FS_LIST, struct.pack("<H", len(out)))
@@ -454,14 +429,8 @@ class Device:
                 raise DeviceError("FS_LIST が進まない")
 
     def fs_utime(self, name: str, mtime: int) -> None:
-        """FAT の更新日時を設定する（mtime は FsEntry.mtime と同じ表現）。v1 のファームでは何もしない。"""
-        if self._proto() < 2:
-            return
+        """FAT の更新日時を設定する（mtime は FsEntry.mtime と同じ表現）。"""
         self.request(P.FS_UTIME, struct.pack("<I", mtime) + name.encode())
-
-    @property
-    def compression(self) -> bool:
-        return self._proto() >= 3
 
     def _read_range(self, nb: bytes, buf: bytearray, start: int, end: int) -> None:
         offs = range(start, end, READ_CHUNK)
@@ -484,7 +453,7 @@ class Device:
             return b"".join(self.pipeline(P.FS_READ, reqs(), done=lambda d: len(d) < READ_CHUNK))
 
         buf = bytearray(size)
-        if not self.compression or size < Z_MIN_FILE:
+        if size < Z_MIN_FILE:
             self._read_range(nb, buf, 0, size)
             return bytes(buf)
 
@@ -536,7 +505,7 @@ class Device:
     def _write_reqs(self, name: str, data: bytes) -> list[tuple[int, bytes]]:
         hdr = name.encode() + b"\x00"
         step = P.MAX_PAYLOAD - 4 - len(hdr)
-        if not self.compression or len(data) < Z_MIN_FILE:
+        if len(data) < Z_MIN_FILE:
             return [(P.FS_WRITE, struct.pack("<I", off) + hdr + data[off:off + step])
                     for off in range(0, max(len(data), 1), step)]
         zmax = P.MAX_PAYLOAD - 6 - len(hdr)

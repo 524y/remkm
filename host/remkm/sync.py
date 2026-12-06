@@ -147,7 +147,7 @@ class DeviceStore:
         self.dev = dev
 
     def list(self) -> dict[str, Meta]:
-        out = {e.name: Meta(e.size, from_fat(e.mtime), None if e.mtime is None else (e.size, e.mtime))
+        out = {e.name: Meta(e.size, from_fat(e.mtime), (e.size, e.mtime))
                for e in self.dev.fs_list() if e.name != MARKER}
         self._sizes = {n: m.size for n, m in out.items()}
         return out

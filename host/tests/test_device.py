@@ -15,7 +15,7 @@ class FakeSerial:
 
     files: dict[str, bytearray] = {}
     drop: set[int] = set()
-    proto = 3
+    proto = 5
     cdc_open = True
     cdc_busy = 0  # この回数だけ CDC_WRITE に BUSY を返す
     cdc_rx = bytearray()
@@ -145,15 +145,13 @@ def test_compressed_roundtrip(dev, kind):
         assert frames < 40  # 非圧縮なら書き 50 + 読み 50 フレーム以上
 
 
-def test_no_compression_on_old_firmware(dev, monkeypatch):
-    FakeSerial.proto = 2
+def test_old_firmware_is_rejected(dev):
+    FakeSerial.proto = 4
     try:
-        dev.ping()
-        dev.fs_write("f", text(20_000))
-        assert dev.ser.zwrites == 0
-        assert dev.fs_read("f", 20_000) == text(20_000)
+        with pytest.raises(D.DeviceError, match="古すぎ"):
+            dev.ping()
     finally:
-        FakeSerial.proto = 3
+        FakeSerial.proto = 5
 
 
 def test_read_write_roundtrip_sizes(dev):
@@ -197,7 +195,7 @@ def test_ping_v5_and_v6(dev):
             (6, True, True, P.USB_KM_MSC_CDC, True, 4096, "0.10.0")
         assert dev.cdc_dtr
     finally:
-        FakeSerial.proto = 3
+        FakeSerial.proto = 5
 
 
 def test_ping_v7_skips_unknown_trailing_fields(dev):
@@ -206,7 +204,7 @@ def test_ping_v7_skips_unknown_trailing_fields(dev):
         st = dev.ping()
         assert (st.proto_ver, st.usb_mode, st.cdc_dtr, st.disk_kib, st.fw_ver) == (7, P.USB_KM_MSC_CDC, True, 4096, "0.11.0")
     finally:
-        FakeSerial.proto = 3
+        FakeSerial.proto = 5
 
 
 def test_parse_ping_versions():
@@ -301,15 +299,16 @@ def test_disconnect_fails_pending_and_notifies():
     d.close()
 
 
-def test_transport_without_baud_probe():
-    """BLE の経路にはボーレートがないので、旧ファームの速度を探らない。"""
-    t = FakeSerial()
-    t.port = "ble:44:1B:F6:D2:4F:CE"
-    t.link = "ble"
-    with D.Device(transport=t) as d:
-        assert d.link == "ble" and d.port_name == t.port
-        assert t.nframes == 0
-        assert d.ping().proto_ver == FakeSerial.proto
+def test_open_sends_nothing():
+    """開いただけでは何も送らない（UART でも旧ファームの速度を探らない）。"""
+    for link in ("uart", "ble"):
+        t = FakeSerial()
+        t.port = "x"
+        t.link = link
+        with D.Device(transport=t) as d:
+            assert d.link == link and d.port_name == "x"
+            assert t.nframes == 0
+            assert d.ping().proto_ver == FakeSerial.proto
 
 
 def test_port_selection(monkeypatch):
