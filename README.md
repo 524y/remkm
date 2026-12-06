@@ -136,7 +136,7 @@ ESP32 の起動直後は media local（リモートからはドライブが見�
 python -m remkm.cli media local      # ESP32 側で使う（リモートからは「メディアなし」。起動直後はこの状態）
 python -m remkm.cli put app.log      # ローカル → ディスク
 python -m remkm.cli media remote     # リモート PC に USB ドライブとして提示
-# リモートで「取り出し」すると自動で local に戻る
+# リモートで「取り出し」すると自動で local に戻る（fw 0.9.1 以降）
 python -m remkm.cli get from_remote.log
 python -m remkm.cli ls               # サイズ・更新日時・名前
 python -m remkm.cli pull [DIR]       # 全ファイルを DIR（既定 ~/remkm-storage、$REMKM_DIR で変更）へ上書きコピー。

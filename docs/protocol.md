@@ -85,7 +85,7 @@ BLE_PAIR / BLE_UNPAIR を BLE から送ると `DENIED`。
 | 0x81 | EVENT_LED | leds:u8（bit0 NumLock, bit1 CapsLock, bit2 ScrollLock, bit3 Compose, bit4 Kana） |
 | 0x82 | LOG | utf8 text |
 | 0x83 | EVENT_USB | mounted:u8, suspended:u8 |
-| 0x84 | EVENT_MEDIA | owner:u8（0=local, 1=remote）。リモート側の「取り出し」で local に変わった時なども通知 |
+| 0x84 | EVENT_MEDIA | owner:u8（0=local, 1=remote）。リモート側の「取り出し」（SCSI START STOP UNIT, LoEj=1）で local に変わった時なども通知（fw 0.9.1 以降。それより前は取り出しを無視していた） |
 
 ### status コード
 

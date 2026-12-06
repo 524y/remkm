@@ -153,9 +153,14 @@ ESP32 は CDC のバイト列をそのまま中継する。
 - COM ポートが消えても終わらず、再び現れるのを待って開き直す（ESP32 のリセット・抜き差しのたびにクリックしなくて済む）
 - 動いていることが見えるようにする（最小化したウィンドウか、通知領域のアイコン `NotifyIcon`）。閉じれば止まる
 - クリップボード: Windows PowerShell 5.1 の `Get-Clipboard -Raw` / `Set-Clipboard`
-- `EJECT` を受けたら、ストレージのドライブを取り出す
-  （例: `(New-Object -ComObject Shell.Application).Namespace(17).ParseName("E:").InvokeVerb("Eject")`。
-  ドライブはボリュームラベルか、起動時の `$PSScriptRoot` で特定。remote に戻るとドライブ名が変わることがあるので毎回探す）
+- `EJECT` を受けたら、ストレージのドライブを取り出す。`Add-Type` の C# から `CreateFile("\\.\E:")` →
+  `DeviceIoControl` で FSCTL_LOCK_VOLUME → FSCTL_DISMOUNT_VOLUME → IOCTL_STORAGE_MEDIA_REMOVAL(FALSE) →
+  IOCTL_STORAGE_EJECT_MEDIA の順に呼ぶ（Win11 VM で管理者なしで動くことを確認済み、2026-12-06）。
+  ロックに失敗したら（ファイルを開いている等）そこで止めて `EJECT_FAIL` を返す。
+  ドライブはボリュームラベルか、起動時の `$PSScriptRoot` で特定し、ディスクの FriendlyName も確かめる。
+  remote に戻るとドライブ名が変わることがあるので毎回探す
+  - シェル動詞（`Shell.Application` の `InvokeVerb("Eject")` / `Verbs()` の `E&ject` の `DoIt()`）は、
+    対話デスクトップのないセッションでは何も起きなかった。ログオン中のデスクトップで効くかは未確認だが、使わない
 - ボリュームラベル: 今はフォーマット時にラベルを付けていない。`REMKM` などを付けると探しやすい（FatFs の `f_setlabel`）
 
 ## 実装の手順
@@ -229,6 +234,11 @@ ESP32 は CDC のバイト列をそのまま中継する。
 - CDC の COM ポートがドライバ追加なしで現れるか（Windows 10 / 11）。複合デバイスとして正しく認識されるか
 - .ps1 の右クリック「PowerShell で実行」が、既定の実行ポリシー（Restricted）で動くか。Windows 11 でメニューのどこに出るか
 - `-ExecutionPolicy Bypass` がグループポリシーのない環境で効くか
-- `InvokeVerb("Eject")` が日本語版 Windows でも効くか（動詞名がローカライズされていないか）
-- 取り出し後に media remote に戻したとき、ドライブが再認識されるか（TODO の既存項目と同じ）
+- 確認済み（Win11 VM・SPICE の USB リダイレクト、fw 0.9.1、2026-12-06）:
+  - 起動直後（media local）: ディスクは No Media。ただしドライブ文字（E:）はサイズ 0 のリムーバブルとして残る
+  - media remote で E: に FAT が現れる。Windows は `System Volume Information` を作る（同期の対象外なので影響なし）
+  - `DeviceIoControl` での取り出し（管理者なし）で ESP32 が local に戻り、Windows は No Media になる（勝手に再マウントしない）
+  - その後 media remote に戻すと、操作なしで再認識する（ドライブ文字も同じ）
+  - リモート操作中に手元アプリを終了（`--on-exit local`）: Windows で書いた日本語入りのファイルが手元に届き、No Media になる
+- 日本語版 Windows でも同じか（今回の VM は表示が英語）。ログオン中のデスクトップから実行したときも同じか
 - セキュリティソフトが、USB 上のスクリプトや COM ポートの使用を止めないか

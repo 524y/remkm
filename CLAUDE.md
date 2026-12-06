@@ -76,6 +76,8 @@ cd host && ../.venv/bin/python -m remkm.cli ping
 - 圧縮転送（FS_*_Z）は ESP32-S3 ROM の miniz。`tdefl` はスタックを多く使うので link_rx のスタックは 16 KiB
   （6 KiB ではスタックオーバーフローで再起動した）。ROM の tdefl は遅いので、デバイス側の圧縮（pull）は 4 倍以上縮むときだけ
 - VID/PID 303A:4A10（KM のみ）/ 303A:4A11（KM+ストレージ）は試作用の仮値
+- esp_tinyusb の取り出し処理（`tud_msc_start_stop_cb`）は `auto_mount_off` だと何もしない。トップの `CMakeLists.txt` で
+  リンク前に objcopy で弱いシンボルにし、`storage.c` の定義を使っている（TinyUSB 側に弱い既定実装があるので `--wrap` は効かない）
 - `sdkconfig.defaults` を変えても、既存の `sdkconfig` にその項目があると反映されない（`sdkconfig` は git 管理外。消して作り直す）。
   アプリ領域は `partitions.csv` で 3 MB（BLE スタック込みで約 680 KB になり、既定の 1 MB では余裕がないため）
 - BLE 接続直後に接続間隔・PHY・データ長の変更を同時に要求すると、この PC（Realtek 0bda:4852）との間で

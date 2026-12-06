@@ -15,6 +15,8 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "tusb.h"
 #include "tinyusb_msc.h"
 #include "proto.h"
 #include "status_led.h"
@@ -26,6 +28,7 @@ static esp_blockdev_handle_t s_bdev;
 static uint32_t s_kib;
 static SemaphoreHandle_t s_lock;
 static storage_owner_cb_t s_cb;
+static TaskHandle_t s_eject_task;
 
 /* MSC（リモート PC）と FATFS（ESP32 側）のどちらの読み書きも LED のアクセス表示に出す */
 static const esp_blockdev_ops_t *s_ops_orig;
@@ -48,6 +51,30 @@ static void msc_event_cb(tinyusb_msc_storage_handle_t handle, tinyusb_msc_event_
     if (event->id == TINYUSB_MSC_EVENT_MOUNT_COMPLETE && s_cb) {
         s_cb(event->mount_point == TINYUSB_MSC_STORAGE_MOUNT_USB ? MEDIA_REMOTE : MEDIA_LOCAL);
     }
+}
+
+/* リモートの「取り出し」で media を local に戻す。切替は FAT のマウントを伴うので、
+ * TinyUSB のタスク（SCSI 処理中）ではなく専用タスクで行う */
+static void eject_task(void *arg)
+{
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        if (storage_owner() == MEDIA_REMOTE) {
+            ESP_LOGI(TAG, "ejected by remote -> local");
+            storage_set_owner(MEDIA_LOCAL);  /* MOUNT_COMPLETE → on_owner → EVENT_MEDIA */
+        }
+    }
+}
+
+/* esp_tinyusb の同名関数より優先される（CMakeLists.txt で向こうを弱いシンボルにしている） */
+bool tud_msc_start_stop_cb(uint8_t lun, uint8_t power_condition, bool start, bool load_eject)
+{
+    (void)lun;
+    (void)power_condition;
+    if (load_eject && !start && s_eject_task) {
+        xTaskNotifyGive(s_eject_task);
+    }
+    return true;
 }
 
 esp_err_t storage_init(size_t bytes, storage_owner_cb_t cb)
@@ -97,6 +124,7 @@ esp_err_t storage_init(size_t bytes, storage_owner_cb_t cb)
         return err;
     }
     s_kib = bytes / 1024;
+    xTaskCreate(eject_task, "msc_eject", 3072, NULL, 5, &s_eject_task);
     ESP_LOGI(TAG, "ramdisk %u KiB in PSRAM (media local)", (unsigned)s_kib);
     return ESP_OK;
 }
