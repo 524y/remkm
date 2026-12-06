@@ -64,6 +64,20 @@ FOCUS_SEC = 1.0  # 基板 LED 用。ファームは 3 秒来ないと「手元�
 RESCAN_SEC = 2.0
 TYPE_GAP_SEC = 0.008  # 端末からの文字入力: 押下・解放の間隔
 ON_EXIT_CHOICES = ("local", "remote", "keep")  # 終了時のストレージ（--on-exit）
+DEFAULT_USB_MODE = P.USB_KM_MSC_CDC  # --usb-mode を省略したとき、USB をまだ始めていない ESP32 で始める構成
+
+
+def usb_mode_request(current: int, wanted: int | None) -> int | None:
+    """接続時に ESP32 へ送る USB 構成（送らなくてよければ None）。
+
+    構成は ESP32 の電源を切るまで保たれ、上げる方向（off → on → cdc）にだけ変わる。
+    指定なし（wanted=None）: まだ始めていなければ既定の構成で始め、始めてあればその構成に合わせる。
+    指定あり: 今より上なら上げる。今以下なら今のまま（下げられない）。"""
+    if current == P.USB_NONE:
+        return DEFAULT_USB_MODE if wanted is None else wanted
+    if wanted is not None and wanted > current:
+        return wanted
+    return None
 EJECT_TIMEOUT = 10.0  # リモートのスクリプトに取り出しを頼んでから、ESP32 が local になるのを待つ時間
 EJECT_FEATURE = "eject"  # HELLO で知らせる機能名（EJECT / EJECT_FAIL / EJECT_NONE）
 
@@ -334,14 +348,14 @@ class Agent:
 
     def on_connected(self, dev: Device, st: Status) -> None:
         self.last_error = None
-        print(f"connected: {dev.port_name} fw={st.fw_ver} usb_mounted={st.usb_mounted} "
-              f"msc={st.msc_enabled}", flush=True)
+        print(f"connected: {dev.port_name} fw={st.fw_ver}", flush=True)
         if dev.link == "ble":
             # 無線で（再）接続したことは必ず知らせる（見知らぬ接続に気付けるように）
             notify(f"BLE で ESP32 に接続しました（{dev.port_name[4:]}）")
             b = dev.ble_status()
             if b.uart_active:
                 notify("ESP32 は COM（有線）で使用中のため、BLE からの操作は受け付けられません")
+        st = self.start_usb(dev, st)
         if st.msc_enabled and not self.args.no_sync and self.storage is None:
             self.storage = self.new_storage()
             print(f"storage: キーボードの操作先に連動（手元: {self.args.sync_dir}）", flush=True)
@@ -352,8 +366,25 @@ class Agent:
         else:
             self.link.disconnected()
             if self.clip:
-                print("clipboard: USB 構成が cdc ではないので共有できません（remkm.cli msc cdc）", flush=True)
+                print("clipboard: USB 構成が cdc ではないので共有できません（--usb-mode cdc か remkm.cli msc cdc で上げる）",
+                      flush=True)
         self.send_focus()
+
+    def start_usb(self, dev: Device, st: Status) -> Status:
+        """USB を始める・構成を上げる（usb_mode_request）。PING をやり直した Status を返す。"""
+        wanted = P.USB_MODES[self.args.usb_mode] if self.args.usb_mode else None
+        req = usb_mode_request(st.usb_mode, wanted)
+        name = P.USB_MODE_NAMES.get
+        if req is None:
+            note = f"（{self.args.usb_mode} は下げられないので、下げるには remkm.cli reset）" \
+                if wanted is not None and wanted < st.usb_mode else "（ESP32 の構成に合わせる）"
+            print(f"usb: {name(st.usb_mode)}{note}", flush=True)
+            return st
+        before = st.usb_mode
+        mode = dev.set_usb_mode(req)
+        print(f"usb: {name(mode)}（" + ("開始" if before == P.USB_NONE else f"{name(before)} から上げた。リモートで付け直し")
+              + "）", flush=True)
+        return dev.ping()
 
     def on_disconnected(self, why: str) -> None:
         print(f"device lost: {why}", flush=True)
@@ -671,6 +702,11 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--stick-scroll-units", type=float, default=12.0,
                     help="TrackPoint スクロール 1 段あたりの移動量（小さいほど速い）")
     ap.add_argument("--only", action="append", help="この名前の入力デバイスだけ使う（複数指定可）")
+    ap.add_argument("--usb-mode", choices=list(P.USB_MODES),
+                    help="USB 構成: off=キーボード・マウスのみ、on=+ストレージ、cdc=+仮想シリアル（クリップボード共有）。"
+                         "ESP32 の電源を入れてから最初の接続で USB を始める（省略時 cdc）。その後は ESP32 の構成に合わせ、"
+                         "指定が上のときだけ上げる（下げるには remkm.cli reset）",
+                    default=None)
     ap.add_argument("--sync-dir", default=sync.default_dir(),
                     help="ストレージと同期する手元ディレクトリ（既定: $REMKM_DIR か ~/remkm-storage）")
     ap.add_argument("--no-sync", action="store_true",

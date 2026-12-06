@@ -5,6 +5,8 @@ ESP32 が作る入力デバイスを EVIOCGRAB で独占して読み、送った
 
   sg input -c ".venv/bin/python host/tests/e2e.py"              # COM（UART）経由
   sg input -c ".venv/bin/python host/tests/e2e.py --port ble"   # BLE 経由（remkm.cli pair 済みで）
+
+最初に ESP32 をリセットし、USB 構成を off → on → cdc と上げる（--no-reset で省く）。その後の試験は cdc で行う。
 """
 
 from __future__ import annotations
@@ -28,7 +30,7 @@ from remkm import keymap  # noqa: E402
 from remkm import sync  # noqa: E402
 from remkm import winscript  # noqa: E402
 from remkm import protocol as P  # noqa: E402
-from remkm.device import CH343_ID_GLOB, Device, DeviceError  # noqa: E402
+from remkm.device import CH343_ID_GLOB, Device, DeviceError, reset_device, wait_ready  # noqa: E402
 
 VID = 0x303A
 results: list[tuple[str, bool, str]] = []
@@ -1004,6 +1006,62 @@ def test_agent_eject(dev: Device) -> None:
             dev.media(True)
 
 
+def usb_pids() -> set[int]:
+    """この PC に見えている ESP32 の USB の PID（sysfs）。"""
+    out = set()
+    for d in glob.glob("/sys/bus/usb/devices/*/idVendor"):
+        try:
+            with open(d) as f:
+                if int(f.read(), 16) != VID:
+                    continue
+            with open(os.path.join(os.path.dirname(d), "idProduct")) as f:
+                out.add(int(f.read(), 16))
+        except (OSError, ValueError):
+            pass
+    return out
+
+
+def wait_pids(want: set[int], timeout: float = 8.0) -> set[int]:
+    end = time.monotonic() + timeout
+    while (got := usb_pids()) != want and time.monotonic() < end:
+        time.sleep(0.2)
+    return got
+
+
+def test_usb_modes() -> None:
+    """リセット直後は USB を始めていない（JTAG も見えない）。MSC_ENABLE で off → on → cdc と上がり、下げる要求は無視される。
+    リセットは CH343 で行うので COM がつながっているときだけ。終わると cdc。"""
+    print("[usb modes]")
+    if not glob.glob(CH343_ID_GLOB):
+        print("  (COM がないので省略)")
+        return
+    reset_device()
+    time.sleep(1.5)
+    with Device() as dev:
+        st = wait_ready(dev)
+        check("reset: usb not started", st.usb_mode == P.USB_NONE and not st.usb_mounted, str(st))
+        check("reset: nothing on USB", wait_pids(set(), 3) == set(), str(usb_pids()))
+        for mode, pid in ((P.USB_KM, 0x4A10), (P.USB_KM_MSC, 0x4A11), (P.USB_KM_MSC_CDC, 0x4A12)):
+            name = P.USB_MODE_NAMES[mode]
+            got = dev.set_usb_mode(mode)
+            check(f"{name}: mode", got == mode and dev.ping().usb_mode == mode, P.USB_MODE_NAMES.get(got))
+            check(f"{name}: PID {pid:04X}", wait_pids({pid}) == {pid}, str([f"{p:04X}" for p in usb_pids()]))
+        got = dev.set_usb_mode(P.USB_KM)
+        check("off after cdc: stays cdc", got == P.USB_KM_MSC_CDC and dev.ping().usb_mode == P.USB_KM_MSC_CDC)
+        time.sleep(1.0)
+        check("off after cdc: still 4A12", usb_pids() == {0x4A12})
+
+
+def wait_inputs(timeout: float = 10.0) -> dict[str, evdev.InputDevice]:
+    """USB を始めた直後は入力デバイスが出てくるまで待つ（キーボード・マウス・絶対ポインタがそろうまで）。"""
+    end = time.monotonic() + timeout
+    while True:
+        inputs = find_inputs()
+        if {"keyboard", "mouse", "abs"} <= inputs.keys() and glob.glob(CDC_ID_GLOB) or time.monotonic() > end:
+            return inputs
+        time.sleep(0.3)
+
+
 def test_link(dev: Device) -> None:
     """経路の応答時間と、BLE 使用時の UART 優先。"""
     print(f"[link: {dev.link}]")
@@ -1034,7 +1092,7 @@ def test_link(dev: Device) -> None:
             check("ble: UART 使用中は BUSY", False)
         except DeviceError as ex:
             check("ble: UART 使用中は BUSY", "BUSY" in str(ex), str(ex))
-        check("ble: PING は UART 使用中でも可", dev.ping().proto_ver >= 5)
+        check("ble: PING は UART 使用中でも可", dev.ping().proto_ver >= 8)
     time.sleep(3.2)
     dev.release_all()
     check("ble: UART が止まると BLE で操作できる", dev.ble_status().active_link == P.LINK_BLE)
@@ -1043,8 +1101,15 @@ def test_link(dev: Device) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", help="シリアルポート / ble（省略時は COM 優先）")
+    ap.add_argument("--no-reset", action="store_true", help="ESP32 をリセットしない（USB 構成の上げ方の試験を省く）")
     args = ap.parse_args()
-    inputs = find_inputs()
+    if not args.no_reset:
+        test_usb_modes()
+    with Device(args.port) as dev:  # USB をまだ始めていなければ cdc で始める
+        st = wait_ready(dev, 30)
+        if st.usb_mode != P.USB_KM_MSC_CDC:
+            print("usb:", P.USB_MODE_NAMES[dev.set_usb_mode(P.USB_KM_MSC_CDC)])
+    inputs = wait_inputs()
     print("inputs:", {k: v.path for k, v in inputs.items()})
     grabbed = {}
     for role, d in inputs.items():
@@ -1074,8 +1139,7 @@ def main() -> int:
             test_cdc(dev)
             test_agent_clip(dev)
             test_agent_eject(dev)
-            if st0.msc_enabled:
-                dev.media(bool(st0.media_owner))  # 試験前の media に戻す
+            dev.media(bool(st0.media_owner))  # 試験前の media に戻す
             dev.release_all()
     finally:
         for d in {id(d): d for d in grabbed.values()}.values():

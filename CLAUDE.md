@@ -99,6 +99,10 @@ cd host && ../.venv/bin/python -m remkm.cli ping
 - TinyUSB の `tud_cdc_n_read` は USB タスク以外から呼ばない（`usbd_defer_func` で USB タスクに回す）。読んだあと次の受信を
   始めるので、USB タスクが ep_buf を FIFO へ写す前に DMA で上書きされ、64 バイトのパケットが消えて次が 2 回届く
 - 4A12 の CDC は Linux では `/dev/serial/by-id/usb-remkm_*-if02`（CH343 の `usb-1a86_*` と取り違えない）
+- ESP32 は起動しても USB を始めない（proto v8、fw 0.12.0）。手元から `MSC_ENABLE` で始め、構成は上げる方向にだけ変わる
+  （`tinyusb_driver_uninstall` → `install` で作り直す。PHY は `usb_km_init` で OTG につないだまま `skip_setup` で渡す）。
+  PHY を OTG に切り替えないと、内蔵の USB-Serial-JTAG（303A:1001）がリモートに見えたままになる。E2E は最初にリセットして
+  off → on → cdc を試す（`--no-reset` で省く）。`remkm.cli type` などは USB を始めていないと何も届かない
 - esp_tinyusb の取り出し処理（`tud_msc_start_stop_cb`）は `auto_mount_off` だと何もしない。トップの `CMakeLists.txt` で
   リンク前に objcopy で弱いシンボルにし、`storage.c` の定義を使っている（TinyUSB 側に弱い既定実装があるので `--wrap` は効かない）
 - `sdkconfig.defaults` を変えても、既存の `sdkconfig` にその項目があると反映されない（`sdkconfig` は git 管理外。消して作り直す）。

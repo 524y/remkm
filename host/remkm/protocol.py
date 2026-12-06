@@ -1,10 +1,10 @@
-"""remkm シリアルプロトコル v7（docs/protocol.md）のエンコード・デコード。"""
+"""remkm シリアルプロトコル v8（docs/protocol.md）のエンコード・デコード。"""
 
 from __future__ import annotations
 
 import struct
 
-PROTO_VERSION = 7  # firmware/main/proto.h の PROTO_VERSION と同じ
+PROTO_VERSION = 8  # firmware/main/proto.h の PROTO_VERSION と同じ
 
 # host -> device
 KBD = 0x01
@@ -48,9 +48,11 @@ STATUS_NAMES = {0: "OK", 1: "ERR", 2: "BAD_REQUEST", 3: "BUSY", 4: "NOT_FOUND", 
 ST_BUSY = 3
 ST_NOT_OPEN = 8
 
-# USB 構成（MSC_ENABLE の値）
+# USB 構成（MSC_ENABLE の値）。上げる方向（off → on → cdc）にだけ変わる。USB_NONE は PING の usb_mode だけ（USB をまだ始めていない）
 USB_KM, USB_KM_MSC, USB_KM_MSC_CDC = 0, 1, 2
-USB_MODE_NAMES = {USB_KM: "off", USB_KM_MSC: "on", USB_KM_MSC_CDC: "cdc"}
+USB_NONE = 0xFF
+USB_MODE_NAMES = {USB_KM: "off", USB_KM_MSC: "on", USB_KM_MSC_CDC: "cdc", USB_NONE: "none"}
+USB_MODES = {"off": USB_KM, "on": USB_KM_MSC, "cdc": USB_KM_MSC_CDC}
 
 MAX_PAYLOAD = 1024
 

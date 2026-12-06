@@ -6,9 +6,11 @@
 #include <string.h>
 #include "esp_log.h"
 #include "esp_mac.h"
+#include "esp_private/usb_phy.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "tinyusb.h"
 #include "class/hid/hid_device.h"
@@ -181,6 +183,10 @@ static const char *s_strings[] = {
     "remkm Storage",             /* 7 */
 };  /* esp_tinyusb の上限は 8 個 */
 static bool s_combo; /* HID を 1 インターフェースにまとめた構成（CDC 付き） */
+static volatile usb_mode_t s_mode = USB_MODE_NONE;
+static usb_phy_handle_t s_phy;
+/* km_task が TinyUSB を呼ぶ間と、USB を止める・始める間を排他にする（作り直しの途中で tud_hid_* を呼ばない） */
+static SemaphoreHandle_t s_usb_lock;
 
 /* ---- state ------------------------------------------------------------ */
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -217,7 +223,7 @@ static bool any_pressed(void)
 
 static void wake_if_needed(void)
 {
-    if (s_suspended && tud_suspended()) {
+    if (s_suspended && s_mode != USB_MODE_NONE && tud_suspended()) {
         tud_remote_wakeup();
     }
 }
@@ -225,6 +231,7 @@ static void wake_if_needed(void)
 void usb_km_touch(void) { s_last_touch = esp_timer_get_time(); }
 bool usb_km_mounted(void) { return s_mounted; }
 uint8_t usb_km_leds(void) { return s_leds; }
+usb_mode_t usb_km_mode(void) { return s_mode; }
 
 void usb_km_kbd(uint8_t mods, const uint8_t keys[6])
 {
@@ -350,6 +357,59 @@ static int32_t take_clamped(int32_t *acc, int32_t lim)
     return v;
 }
 
+/* km_task から s_usb_lock を持って呼ぶ */
+static void send_reports(void)
+{
+    /* まとめた構成では全レポートが 1 つのエンドポイントを使う（1 ms に 1 つ、キーボード優先） */
+    const uint8_t mouse_inst = s_combo ? HID_KBD : HID_MOUSE;
+    const uint8_t abs_inst = s_combo ? HID_KBD : HID_ABS;
+    const bool boot = s_combo && tud_hid_n_get_protocol(HID_KBD) == HID_PROTOCOL_BOOT;
+    uint8_t kr[8];
+    if (tud_hid_n_ready(HID_KBD) && xQueueReceive(s_kbd_q, kr, 0) == pdTRUE) {
+        tud_hid_n_report(HID_KBD, s_combo && !boot ? RID_KBD : 0, kr, sizeof(kr));
+    }
+    if (boot) { /* ブートプロトコル中はキーボード以外を送れない。溜めずに捨てる */
+        xQueueReset(s_mouse_q);
+        xQueueReset(s_cons_q);
+        xQueueReset(s_sys_q);
+        taskENTER_CRITICAL(&s_mux);
+        s_dx = s_dy = s_wheel = s_pan = 0;
+        s_mouse_dirty = s_abs_dirty = false;
+        taskEXIT_CRITICAL(&s_mux);
+        return;
+    }
+    mouse_report_t mr;
+    uint16_t cr[2];
+    uint8_t sr[2];
+    if (tud_hid_n_ready(mouse_inst) && xQueueReceive(s_cons_q, cr, 0) == pdTRUE) {
+        tud_hid_n_report(mouse_inst, RID_CONSUMER, cr, sizeof(cr));
+    } else if (tud_hid_n_ready(mouse_inst) && xQueueReceive(s_sys_q, sr, 0) == pdTRUE) {
+        tud_hid_n_report(mouse_inst, RID_SYSTEM, sr, sizeof(sr));
+    } else if (tud_hid_n_ready(mouse_inst) && xQueueReceive(s_mouse_q, &mr, 0) == pdTRUE) {
+        tud_hid_n_report(mouse_inst, RID_MOUSE, &mr, sizeof(mr));
+    } else if (s_mouse_dirty && uxQueueMessagesWaiting(s_mouse_q) == 0 && tud_hid_n_ready(mouse_inst)) {
+        mouse_report_t r;
+        taskENTER_CRITICAL(&s_mux);
+        r.buttons = s_btn;
+        r.x = (int16_t)take_clamped(&s_dx, 32767);
+        r.y = (int16_t)take_clamped(&s_dy, 32767);
+        r.wheel = (int8_t)take_clamped(&s_wheel, 127);
+        r.pan = (int8_t)take_clamped(&s_pan, 127);
+        s_mouse_dirty = s_dx || s_dy || s_wheel || s_pan;
+        taskEXIT_CRITICAL(&s_mux);
+        tud_hid_n_report(mouse_inst, RID_MOUSE, &r, sizeof(r));
+    }
+    if (s_abs_dirty && tud_hid_n_ready(abs_inst)) {
+        abs_report_t r;
+        taskENTER_CRITICAL(&s_mux);
+        r = s_abs;
+        s_abs.wheel = s_abs.pan = 0;
+        s_abs_dirty = false;
+        taskEXIT_CRITICAL(&s_mux);
+        tud_hid_n_report(abs_inst, s_combo ? RID_ABS : 0, &r, sizeof(r));
+    }
+}
+
 static void km_task(void *arg)
 {
     for (;;) {
@@ -364,57 +424,16 @@ static void km_task(void *arg)
             usb_km_release_all();
         }
 
-        if (!tud_mounted() || tud_suspended()) {
-            continue;
-        }
-        /* まとめた構成では全レポートが 1 つのエンドポイントを使う（1 ms に 1 つ、キーボード優先） */
-        const uint8_t mouse_inst = s_combo ? HID_KBD : HID_MOUSE;
-        const uint8_t abs_inst = s_combo ? HID_KBD : HID_ABS;
-        const bool boot = s_combo && tud_hid_n_get_protocol(HID_KBD) == HID_PROTOCOL_BOOT;
-        uint8_t kr[8];
-        if (tud_hid_n_ready(HID_KBD) && xQueueReceive(s_kbd_q, kr, 0) == pdTRUE) {
-            tud_hid_n_report(HID_KBD, s_combo && !boot ? RID_KBD : 0, kr, sizeof(kr));
-        }
-        if (boot) { /* ブートプロトコル中はキーボード以外を送れない。溜めずに捨てる */
+        xSemaphoreTake(s_usb_lock, portMAX_DELAY);
+        if (s_mode == USB_MODE_NONE) { /* USB を始める前の入力は溜めずに捨てる（始めるときに全解放する） */
+            xQueueReset(s_kbd_q);
             xQueueReset(s_mouse_q);
             xQueueReset(s_cons_q);
             xQueueReset(s_sys_q);
-            taskENTER_CRITICAL(&s_mux);
-            s_dx = s_dy = s_wheel = s_pan = 0;
-            s_mouse_dirty = s_abs_dirty = false;
-            taskEXIT_CRITICAL(&s_mux);
-            continue;
+        } else if (tud_mounted() && !tud_suspended()) {
+            send_reports();
         }
-        mouse_report_t mr;
-        uint16_t cr[2];
-        uint8_t sr[2];
-        if (tud_hid_n_ready(mouse_inst) && xQueueReceive(s_cons_q, cr, 0) == pdTRUE) {
-            tud_hid_n_report(mouse_inst, RID_CONSUMER, cr, sizeof(cr));
-        } else if (tud_hid_n_ready(mouse_inst) && xQueueReceive(s_sys_q, sr, 0) == pdTRUE) {
-            tud_hid_n_report(mouse_inst, RID_SYSTEM, sr, sizeof(sr));
-        } else if (tud_hid_n_ready(mouse_inst) && xQueueReceive(s_mouse_q, &mr, 0) == pdTRUE) {
-            tud_hid_n_report(mouse_inst, RID_MOUSE, &mr, sizeof(mr));
-        } else if (s_mouse_dirty && uxQueueMessagesWaiting(s_mouse_q) == 0 && tud_hid_n_ready(mouse_inst)) {
-            mouse_report_t r;
-            taskENTER_CRITICAL(&s_mux);
-            r.buttons = s_btn;
-            r.x = (int16_t)take_clamped(&s_dx, 32767);
-            r.y = (int16_t)take_clamped(&s_dy, 32767);
-            r.wheel = (int8_t)take_clamped(&s_wheel, 127);
-            r.pan = (int8_t)take_clamped(&s_pan, 127);
-            s_mouse_dirty = s_dx || s_dy || s_wheel || s_pan;
-            taskEXIT_CRITICAL(&s_mux);
-            tud_hid_n_report(mouse_inst, RID_MOUSE, &r, sizeof(r));
-        }
-        if (s_abs_dirty && tud_hid_n_ready(abs_inst)) {
-            abs_report_t r;
-            taskENTER_CRITICAL(&s_mux);
-            r = s_abs;
-            s_abs.wheel = s_abs.pan = 0;
-            s_abs_dirty = false;
-            taskEXIT_CRITICAL(&s_mux);
-            tud_hid_n_report(abs_inst, s_combo ? RID_ABS : 0, &r, sizeof(r));
-        }
+        xSemaphoreGive(s_usb_lock);
     }
 }
 
@@ -466,29 +485,79 @@ static void usb_event_cb(tinyusb_event_t *event, void *arg)
     if (s_state_cb) s_state_cb(s_mounted, s_suspended);
 }
 
-esp_err_t usb_km_start(usb_mode_t mode, usb_led_cb_t led_cb, usb_state_cb_t state_cb)
+void usb_km_init(usb_led_cb_t led_cb, usb_state_cb_t state_cb)
 {
-    s_combo = mode == USB_MODE_KM_MSC_CDC;
     s_led_cb = led_cb;
+    s_state_cb = state_cb;
+    s_usb_lock = xSemaphoreCreateMutex();
     s_kbd_q = xQueueCreate(64, 8);
     s_mouse_q = xQueueCreate(32, sizeof(mouse_report_t));
     s_cons_q = xQueueCreate(16, sizeof(s_cons));
     s_sys_q = xQueueCreate(8, sizeof(s_sys));
-    s_state_cb = state_cb;
     uint8_t mac[6];
     esp_read_mac(mac, ESP_MAC_WIFI_STA);
     snprintf(s_serial, sizeof(s_serial), "%02X%02X%02X%02X%02X%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    /* PHY を最初に OTG へつないでおく。何もしないと内蔵の USB-Serial-JTAG（303A:1001）がつながったままで、
+     * USB を始めるまでリモートから ESP32 の書き換え・フラッシュの読み出しができてしまう。
+     * OTG の D+ プルアップは USB を始めるまで入らないので、リモートからは何も見えない。PHY は止めずに使い続ける */
+    const usb_phy_config_t phy_conf = {
+        .controller = USB_PHY_CTRL_OTG,
+        .target = USB_PHY_TARGET_INT,
+        .otg_mode = USB_OTG_MODE_DEVICE,
+        .otg_speed = USB_PHY_SPEED_FULL,
+    };
+    esp_err_t err = usb_new_phy(&phy_conf, &s_phy);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "usb_new_phy: %s", esp_err_to_name(err));
+    }
+    xTaskCreatePinnedToCore(km_task, "km", 4096, NULL, 6, NULL, 1);
+}
+
+void usb_km_stop(void)
+{
+    if (s_mode == USB_MODE_NONE) {
+        return;
+    }
+    xSemaphoreTake(s_usb_lock, portMAX_DELAY);
+    tud_disconnect();
+    vTaskDelay(pdMS_TO_TICKS(50)); /* TinyUSB のタスクが処理中の転送を終えるのを待つ（止めるときにタスクを消すため） */
+    esp_err_t err = tinyusb_driver_uninstall();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "tinyusb_driver_uninstall: %s", esp_err_to_name(err));
+    }
+    s_mode = USB_MODE_NONE;
+    s_mounted = s_suspended = false;
+    s_leds = 0;
+    xSemaphoreGive(s_usb_lock);
+    usb_km_release_all();
+    if (s_state_cb) s_state_cb(false, false);
+    /* ホストが切断に気付いてから付け直す（短すぎると抜き差しと見なされないことがある） */
+    vTaskDelay(pdMS_TO_TICKS(300));
+}
+
+esp_err_t usb_km_set_mode(usb_mode_t mode)
+{
+    if (mode >= USB_MODE_COUNT) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (mode == s_mode) {
+        return ESP_OK;
+    }
+    usb_km_stop();
     static const uint16_t pids[] = {PID_KM, PID_KM_MSC, PID_KM_MSC_CDC};
     static const char *const names[] = {"remkm KM", "remkm KM+Storage", "remkm KM+Storage+Serial"};
     static const uint8_t *const cfgs[] = {s_cfg_km, s_cfg_km_msc, s_cfg_km_msc_cdc};
+    const bool combo = mode == USB_MODE_KM_MSC_CDC;
+
+    xSemaphoreTake(s_usb_lock, portMAX_DELAY);
+    s_combo = combo;
     s_dev_desc.idProduct = pids[mode];
     s_strings[2] = names[mode];
-    if (mode == USB_MODE_KM_MSC_CDC) { /* IAD を使う複合デバイス（Windows が CDC の 2 インターフェースを 1 つの機能として扱う） */
-        s_dev_desc.bDeviceClass = TUSB_CLASS_MISC;
-        s_dev_desc.bDeviceSubClass = MISC_SUBCLASS_COMMON;
-        s_dev_desc.bDeviceProtocol = MISC_PROTOCOL_IAD;
-        s_strings[6] = "remkm Serial"; /* 絶対ポインタ用の文字列は使わないので CDC に回す */
-    }
+    /* CDC 付きは IAD を使う複合デバイス（Windows が CDC の 2 インターフェースを 1 つの機能として扱う） */
+    s_dev_desc.bDeviceClass = combo ? TUSB_CLASS_MISC : 0x00;
+    s_dev_desc.bDeviceSubClass = combo ? MISC_SUBCLASS_COMMON : 0x00;
+    s_dev_desc.bDeviceProtocol = combo ? MISC_PROTOCOL_IAD : 0x00;
+    s_strings[6] = combo ? "remkm Serial" : "remkm Absolute Pointer"; /* CDC 付きでは絶対ポインタ用の文字列を CDC に回す */
 
     tinyusb_config_t cfg = {
         .port = TINYUSB_PORT_FULL_SPEED_0,
@@ -499,14 +568,19 @@ esp_err_t usb_km_start(usb_mode_t mode, usb_led_cb_t led_cb, usb_state_cb_t stat
             .string_count = sizeof(s_strings) / sizeof(s_strings[0]),
             .full_speed_config = cfgs[mode],
         },
+        .phy = {.skip_setup = true}, /* usb_km_init でつないだものを使い続ける */
         .event_cb = usb_event_cb,
     };
     esp_err_t err = tinyusb_driver_install(&cfg);
+    if (err == ESP_OK) {
+        s_mode = mode;
+    }
+    xSemaphoreGive(s_usb_lock);
+    usb_km_release_all(); /* 始める前・作り直す前に押されていたものを残さない */
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "tinyusb_driver_install: %s", esp_err_to_name(err));
         return err;
     }
-    xTaskCreatePinnedToCore(km_task, "km", 4096, NULL, 6, NULL, 1);
     ESP_LOGI(TAG, "USB started (PID %04X, mode=%d)", s_dev_desc.idProduct, mode);
     return ESP_OK;
 }

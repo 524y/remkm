@@ -1,6 +1,6 @@
 #pragma once
 /* docs/protocol.md と対応 */
-#define PROTO_VERSION 7
+#define PROTO_VERSION 8
 
 enum {
     T_KBD = 0x01, T_MOUSE_REL = 0x02, T_MOUSE_ABS = 0x03, T_RELEASE_ALL = 0x04, T_PING = 0x05, T_CONSUMER = 0x06, T_SYSTEM = 0x07, T_FOCUS = 0x08,

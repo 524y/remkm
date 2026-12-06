@@ -10,7 +10,7 @@ typedef enum { MEDIA_LOCAL = 0, MEDIA_REMOTE = 1 } media_owner_t;
 
 typedef void (*storage_owner_cb_t)(media_owner_t owner);
 
-/* MSC ドライバと PSRAM ブロックデバイスを用意する（tinyusb_driver_install より前に呼ぶ） */
+/* MSC ドライバと PSRAM ブロックデバイスを用意する（1 回だけ。USB を止めている間＝tinyusb_driver_install より前に呼ぶ） */
 esp_err_t storage_init(size_t bytes, storage_owner_cb_t cb);
 bool storage_enabled(void);
 uint32_t storage_size_kib(void);

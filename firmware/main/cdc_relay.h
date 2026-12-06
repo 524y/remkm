@@ -5,7 +5,7 @@
 #include <stdint.h>
 #include "esp_err.h"
 
-/* tinyusb_driver_install の後に呼ぶ（USB 構成が CDC 付きのときだけ） */
+/* tinyusb_driver_install の後に 1 回だけ呼ぶ（USB 構成を CDC 付きにしたとき。CDC 付きから先は構成を変えない） */
 esp_err_t cdc_relay_start(void);
 bool cdc_relay_enabled(void);
 /* リモートでポートが開かれている（DTR=1） */

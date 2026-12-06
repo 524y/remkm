@@ -1,9 +1,9 @@
-# remkm プロトコル v7
+# remkm プロトコル v8
 
 ローカル PC ⇔ ESP32-S3 の通信仕様。言語非依存。経路は UART0（CH343 経由）と BLE の 2 つで、
 どちらも同じフレーム（下記）のバイト列を流す。
 
-手元アプリ（host/remkm）が扱うのは v5（fw 0.8.0）以降。それより古いファームは PING の応答で「書き込み直してください」と出す。
+手元アプリ（host/remkm）が扱うのは v8（fw 0.12.0）以降。それより古いファームは PING の応答で「書き込み直してください」と出す。
 下の各所にある「v1〜v4 での違い」は記録として残している。
 
 ## 物理層（UART）
@@ -67,7 +67,7 @@ body = type:u8  seq:u8  payload[0..1024]  crc16:u16le
 | 0x07 | SYSTEM | usage1:u8, usage2:u8（HID Generic Desktop の System Control。0xA0..0xB7 のみ有効: 0xA9 マイクミュート, 0xB5 表示切替。0=なし） | なし |
 | 0x08 | FOCUS | target:u8（0=ローカル操作中, 1=リモート操作中, 2=なし。基板の LED 表示用。手元アプリは 1 秒ごとに送る） | なし |
 | 0x06 | CONSUMER | usage1:u16, usage2:u16（HID Consumer Page 0x0C。0=なし。押下中の状態を送る） | なし |
-| 0x10 | MSC_ENABLE | mode:u8（USB 構成。0=KM のみ, 1=KM+ストレージ, 2=KM+ストレージ+CDC。2 は v6 以降）。NVS に保存し、変わるときは再起動して USB を再列挙する | RESP |
+| 0x10 | MSC_ENABLE | mode:u8（USB 構成。0=KM のみ, 1=KM+ストレージ, 2=KM+ストレージ+CDC）。USB を始める・構成を上げる（下記） | RESP + mode:u8 |
 | 0x11 | MEDIA | owner:u8（0=local: リモートには「メディアなし」、1=remote: リモートに提示） | RESP |
 | 0x20 | FS_LIST | start:u16（省略時 0。何番目のエントリから返すか。ルートのみ） | RESP + entries |
 | 0x21 | FS_READ | offset:u32, maxlen:u16, name:utf8 | RESP + data |
@@ -86,6 +86,15 @@ FS_* は media owner = local のときのみ受け付ける（remote 中は `BUS
 name は 255 バイトまで。長いと `BAD_REQUEST`（fw 0.10.2 から。それより前は FS_READ / FS_READ_Z / FS_UTIME / FS_DELETE で切り詰めていた）。
 起動直後の media owner は local（fw 0.9.0 から。それより前は remote）。リモートに見せるにはホストが MEDIA remote を送る。
 BLE_PAIR / BLE_UNPAIR を BLE から送ると `DENIED`。
+
+MSC_ENABLE（v8 から。下の「USB 構成」も参照）:
+- 起動直後は USB を始めていない（リモートからは何も見えない）。最初の MSC_ENABLE でその構成の USB を始める
+- 構成は**上げる方向にだけ**変わる（0 → 1 → 2）。今より上なら USB を止めて作り直し（リモートでは抜き差しに見える。
+  ストレージがリモートに見せてあれば先に local に戻す）、今以下なら何もしない。どちらも応答は `OK` で、data は実際の構成
+- 構成は保存しない（ESP32 の電源を切る・リセットするまで保つ）。下げるにはリセットする
+- 応答は USB を作り直した後に返す（0.5 秒ほどかかる）
+- ストレージ（MSC）を用意できなかったときは KM のみで始める（応答の mode で分かる）
+- v7 まで: 値を NVS に保存し、変わるときは ESP32 を再起動して USB を再列挙していた。起動時は NVS の構成（既定 1）で USB を始めていた
 
 CDC_WRITE は、全部を CDC の送信バッファ（4 KiB）に入れられたら `OK`、入らなければ何も入れずに `BUSY`（ホストは少し待って
 同じ data を送り直す）。リモートでポートが開かれていない（DTR=0）ときは捨てて `NOT_OPEN`、USB 構成が CDC 付きでなければ `DISABLED`。
@@ -120,13 +129,15 @@ CDC_WRITE は、全部を CDC の送信バッファ（4 KiB）に入れられた
 ### PING 応答 data
 
 ```
-v7:    proto_ver:u8  usb_mounted:u8  leds:u8  usb_mode:u8  media_owner:u8  disk_kib:u32  cdc_dtr:u8
+v7〜:  proto_ver:u8  usb_mounted:u8  leds:u8  usb_mode:u8  media_owner:u8  disk_kib:u32  cdc_dtr:u8
        fw_ver_len:u8  fw_ver:utf8[fw_ver_len]  [後に足す項目...]
 v6:    proto_ver:u8  usb_mounted:u8  leds:u8  usb_mode:u8  media_owner:u8  disk_kib:u32  cdc_dtr:u8  fw_ver:utf8...
 v5 まで: proto_ver:u8  usb_mounted:u8  leds:u8  msc_enabled:u8  media_owner:u8  disk_kib:u32  fw_ver:utf8...
 ```
 
-- `usb_mode`: MSC_ENABLE の値（0/1/2）。v5 までの `msc_enabled`（0/1）と同じ位置で、0 以外ならストレージ有効
+- `usb_mode`: 今の USB 構成（MSC_ENABLE の値 0/1/2）。0xFF は USB をまだ始めていない（v8）。
+  v5 までの `msc_enabled`（0/1）と同じ位置
+- `media_owner`: ストレージがない（USB 構成 0 か未開始）ときは 0（local）。v7 までは 1 を返していた
 - `cdc_dtr`: リモートで CDC のポートが開かれている（USB 構成が CDC 付きでなければ 0）。ホストは `proto_ver` で読み分ける
 - v7 から `fw_ver` に長さを付けた。**項目を足すときは `fw_ver` の後ろに足す**（前の項目の位置は変えない）。
   ホストは知らない後続のバイトを無視し、応答が短くて無い項目は既定値とみなす。項目を足すだけなら版を上げなくてよい
@@ -174,6 +185,10 @@ flags:u8  n:u16  data...
 - **キープアライブ**: デバイスは最後の有効フレームから 1000 ms 経過すると RELEASE_ALL 相当を実行する。
   ホストはキーやボタンを押している間、200 ms ごとに最新状態（KBD/MOUSE）か PING を送ること。
 - 接続断・USB 再列挙時も全解放する。BLE で操作中に BLE が切れたときも全解放する。
+- USB を始める前に届いた入力（KBD 等）は捨てる。
+- USB を始めるまでネイティブ USB の PHY を OTG 側につないでおく（何もしないと内蔵の USB-Serial-JTAG 303A:1001 が
+  リモートに見え、ESP32 の書き換え・フラッシュの読み出しができてしまう）。電源投入・リセット直後のブートローダーの間
+  （約 1 秒）だけは JTAG が見える
 
 ## 状態 LED
 
@@ -192,6 +207,10 @@ flags:u8  n:u16  data...
 - リモート PC がサスペンド中は、上記の色でゆっくり明滅する
 
 ## USB 構成
+
+起動直後は USB を始めていない。手元アプリが接続したとき MSC_ENABLE で始める（`--usb-mode`、省略時 2=cdc）。
+その後は ESP32 の電源を切る・リセットするまで構成を保ち、上げる方向（0 → 1 → 2）にだけ変わる。
+手元アプリは、指定を省略したときは ESP32 の今の構成に合わせ、指定が今より上のときだけ上げる。
 
 | モード | VID:PID | インターフェース |
 |---|---|---|

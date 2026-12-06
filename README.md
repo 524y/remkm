@@ -83,7 +83,7 @@ cd host && ../.venv/bin/python -m remkm.agent
 
 ### クリップボード共有（Windows のリモート）
 
-1. USB 構成を CDC 付きにする: `python -m remkm.cli msc cdc`
+1. USB 構成を CDC 付きにする（手元アプリの既定。`--usb-mode on` などで起動していたら、`--usb-mode cdc` で起動し直す）
 2. 同期すると、ストレージに `remkm.cmd` が置かれる。リモートでこれをダブルクリックする
    （インストール・管理者権限は不要。止めるときはウィンドウを閉じる）
 
@@ -125,6 +125,7 @@ LED の GPIO は既定 48（DevKitC-1 v1.1 は 38。`idf.py menuconfig` の remk
 | `--hotkey KEY` | 切り替えキー（既定 `rightctrl`。例: `scrolllock`） |
 | `--remote-layout jis\|us` | リモートのキー配列（既定 `jis`） |
 | `--remote-os native\|windows\|linux` | マイクミュート・画面切替キーの送り方 |
+| `--usb-mode off\|on\|cdc` | USB 構成（既定 `cdc`。ESP32 がすでに始めていればそれに合わせ、指定が上のときだけ上げる） |
 | `--clip manual\|auto\|off` | クリップボード共有（既定 `manual`） |
 | `--sync-dir DIR` | 同期先（既定 `~/remkm-storage`。`$REMKM_DIR` でも可） |
 | `--no-sync` | ストレージを同期しない |
@@ -142,7 +143,7 @@ python -m remkm.cli ping                  # 疎通確認
 python -m remkm.cli type "hello"          # 文字列をキー入力
 python -m remkm.cli ls                    # ストレージの一覧（put / get / rm / pull も）
 python -m remkm.cli media remote          # ストレージをリモートに見せる（local で手元側）
-python -m remkm.cli msc cdc               # USB 構成: off=KM のみ / on=+ストレージ（既定）/ cdc=+仮想シリアル
+python -m remkm.cli msc cdc               # USB を始める・構成を上げる: off=KM のみ / on=+ストレージ / cdc=+仮想シリアル
 python -m remkm.cli ble                   # BLE の状態（pair / unpair でペアリング・解除）
 python -m remkm.cli reset                 # ESP32 をリセット
 ```
@@ -158,6 +159,9 @@ python -m remkm.cli reset                 # ESP32 をリセット
     入れて ESP32 を除外する。入れないと、ESP32 が出したキーを keyd が出し直し、それを手元アプリがまた ESP32 に送って入力がループする。
     除外は普段の使い方に影響しないので、入れたままでよい
 - リモートが Linux なら、ストレージは `udisksctl power-off` でなく unmount / 取り出しで外す
+- ESP32 は電源を入れても USB を始めず、リモートからは何も見えない。手元アプリが接続したときに `--usb-mode`
+  （省略時 cdc）の構成で始める。構成は ESP32 の電源を切るまで保ち、上げる方向（off → on → cdc）にだけ変わる。
+  下げるには `remkm.cli reset` してから手元アプリを起動し直す
 - VID/PID（303A:4A10〜4A12）は試作用の仮値。303A は Espressif の VID で、PID は割り当てを受けていない。
   USB 構成ごとに別の PID を使っている（Windows が VID/PID ごとに構成を覚えるため）
 

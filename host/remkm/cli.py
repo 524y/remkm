@@ -8,7 +8,7 @@
   python -m remkm.cli media local|remote
   python -m remkm.cli ls | put FILE [NAME] | get NAME [OUT] | rm NAME | format
   python -m remkm.cli pull [DIR] [--keep-local]   # 全ファイルを DIR（既定 ~/remkm-storage）へ上書きコピー
-  python -m remkm.cli msc on|off|cdc  # USB 構成（cdc: ストレージ＋仮想シリアル）
+  python -m remkm.cli msc off|on|cdc  # USB を始める・構成を上げる（cdc: ストレージ＋仮想シリアル。下げるには reset）
   python -m remkm.cli cdc send [TEXT]  # リモートの仮想シリアルへ送る（TEXT 省略時は標準入力）
   python -m remkm.cli cdc cat          # リモートの仮想シリアルから届いたものを表示し続ける
   python -m remkm.cli focus local|remote|none [SEC]   # 基板 LED の表示確認（SEC 秒保持、既定 5）
@@ -29,6 +29,7 @@ import time
 
 from .device import Device
 from . import keymap
+from . import protocol as P
 from . import sync
 from . import winscript
 
@@ -54,8 +55,9 @@ def main(argv=None) -> int:
     p.add_argument("--keep-local", action="store_true", help="終わっても media を remote に戻さない")
     p = sub.add_parser("focus"); p.add_argument("target", choices=["local", "remote", "none"])
     p.add_argument("sec", type=float, nargs="?", default=5.0)
-    p = sub.add_parser("msc", help="USB 構成: off=KM のみ / on=KM+ストレージ / cdc=KM+ストレージ+仮想シリアル")
-    p.add_argument("state", choices=["on", "off", "cdc"])
+    p = sub.add_parser("msc", help="USB を始める・構成を上げる: off=KM のみ / on=KM+ストレージ / cdc=KM+ストレージ+仮想シリアル"
+                                   "（上げる方向にだけ変わる。下げるには reset）")
+    p.add_argument("state", choices=list(P.USB_MODES))
     p = sub.add_parser("cdc", help="リモートの仮想シリアル（USB 構成が cdc のとき）")
     p.add_argument("action", choices=["send", "cat"])
     p.add_argument("text", nargs="?", help="send: 送る文字列（省略時は標準入力）")
@@ -81,9 +83,11 @@ def main(argv=None) -> int:
 
     owner_name = {0: "local", 1: "remote"}
     with Device(a.port, on_log=lambda s: print(f"[dev] {s}", file=sys.stderr)) as dev:
+        if a.cmd in ("type", "move", "abs", "click") and dev.ping().usb_mode == P.USB_NONE:
+            print("USB をまだ始めていません（手元アプリを起動するか remkm.cli msc off|on|cdc）", file=sys.stderr)
+            return 1
         if a.cmd == "ping":
             s = dev.ping()
-            from . import protocol as P
             print(f"fw={s.fw_ver} proto={s.proto_ver} usb_mounted={s.usb_mounted} leds=0x{s.leds:02x} "
                   f"msc={P.USB_MODE_NAMES.get(s.usb_mode, s.usb_mode)} media={owner_name.get(s.media_owner)} "
                   f"disk={s.disk_kib}KiB" + (f" cdc_open={s.cdc_dtr}" if s.usb_mode == P.USB_KM_MSC_CDC else ""))
@@ -131,7 +135,6 @@ def main(argv=None) -> int:
         elif a.cmd == "format":
             dev.fs_format()
         elif a.cmd == "focus":
-            from . import protocol as P
             target = {"local": P.FOCUS_LOCAL, "remote": P.FOCUS_REMOTE, "none": P.FOCUS_NONE}[a.target]
             end = time.monotonic() + a.sec
             try:
@@ -141,10 +144,10 @@ def main(argv=None) -> int:
             except KeyboardInterrupt:
                 pass
         elif a.cmd == "msc":
-            from . import protocol as P
-            dev.set_usb_mode({"off": P.USB_KM, "on": P.USB_KM_MSC, "cdc": P.USB_KM_MSC_CDC}[a.state])
+            mode = dev.set_usb_mode(P.USB_MODES[a.state])
+            print(f"usb: {P.USB_MODE_NAMES.get(mode, mode)}"
+                  + ("（下げるには reset）" if mode > P.USB_MODES[a.state] else ""))
         elif a.cmd == "ble":
-            from . import protocol as P
             b = dev.ble_status()
             print(f"via={P.LINK_NAMES.get(b.req_link)} active={P.LINK_NAMES.get(b.active_link)} "
                   f"uart_active={b.uart_active} address={b.address}")
@@ -161,7 +164,6 @@ def main(argv=None) -> int:
 
 
 def cmd_cdc(a) -> int:
-    from . import protocol as P
     from .device import DeviceError
 
     def on_event(ftype: int, payload: bytes) -> None:
@@ -177,7 +179,7 @@ def cmd_cdc(a) -> int:
     with Device(a.port, on_log=lambda s: print(f"[dev] {s}", file=sys.stderr), on_event=on_event) as dev:
         st = dev.ping()
         if st.usb_mode != P.USB_KM_MSC_CDC:
-            print("USB 構成が cdc ではありません（remkm.cli msc cdc で切り替え）", file=sys.stderr)
+            print("USB 構成が cdc ではありません（remkm.cli msc cdc で上げる）", file=sys.stderr)
             return 1
         if a.action == "send":
             data = a.text.encode() if a.text is not None else sys.stdin.buffer.read()

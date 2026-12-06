@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from remkm import protocol as P
 from remkm import agent as A
 from remkm import sync as S
 from remkm.device import FsEntry
@@ -15,7 +16,7 @@ from remkm.device import FsEntry
 class FakeDevice:
     """DeviceStore から使われる範囲の偽 ESP32。owner: 0=local, 1=remote。"""
 
-    proto_ver = 5
+    proto_ver = 8
 
     def __init__(self, files=None, owner=1, usb_mode=1):
         self.files = dict(files or {})
@@ -355,3 +356,16 @@ def test_agent_eject_via_script_link(tmp_path, monkeypatch):
     finally:
         ag.storage.stop()
         ag.link.stop()
+
+
+def test_usb_mode_request():
+    """接続時の USB 構成: 未開始なら始める（省略時は既定）、始めてあれば合わせる、指定が上のときだけ上げる。"""
+    N, KM, MSC, CDC = P.USB_NONE, P.USB_KM, P.USB_KM_MSC, P.USB_KM_MSC_CDC
+    assert A.usb_mode_request(N, None) == A.DEFAULT_USB_MODE == CDC
+    assert A.usb_mode_request(N, KM) == KM
+    assert A.usb_mode_request(KM, None) is None
+    assert A.usb_mode_request(MSC, None) is None
+    assert A.usb_mode_request(KM, MSC) == MSC
+    assert A.usb_mode_request(MSC, CDC) == CDC
+    assert A.usb_mode_request(CDC, KM) is None  # 下げない
+    assert A.usb_mode_request(MSC, MSC) is None

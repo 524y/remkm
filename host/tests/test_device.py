@@ -15,7 +15,8 @@ class FakeSerial:
 
     files: dict[str, bytearray] = {}
     drop: set[int] = set()
-    proto = 5
+    proto = 8
+    usb_mode = P.USB_KM_MSC_CDC
     cdc_open = True
     cdc_busy = 0  # この回数だけ CDC_WRITE に BUSY を返す
     cdc_rx = bytearray()
@@ -56,13 +57,12 @@ class FakeSerial:
 
     def handle(self, ftype, p):
         if ftype == P.PING:
-            if FakeSerial.proto >= 7:
-                return (bytes([0, FakeSerial.proto, 1, 0, P.USB_KM_MSC_CDC, 0]) + struct.pack("<I", 4096)
-                        + bytes([FakeSerial.cdc_open, 6]) + b"0.11.0" + b"\x05\x06")  # 後ろに将来の項目
-            if FakeSerial.proto >= 6:
-                return (bytes([0, FakeSerial.proto, 1, 0, P.USB_KM_MSC_CDC, 0]) + struct.pack("<I", 4096)
-                        + bytes([FakeSerial.cdc_open]) + b"0.10.0")
-            return bytes([0, FakeSerial.proto, 0, 0, 1, 0]) + struct.pack("<I", 4096) + b"t"
+            return (bytes([0, FakeSerial.proto, 1, 0, FakeSerial.usb_mode, 0]) + struct.pack("<I", 4096)
+                    + bytes([FakeSerial.cdc_open, 6]) + b"0.12.0" + b"\x05\x06")  # 後ろに将来の項目
+        if ftype == P.MSC_ENABLE:  # 上げる方向にだけ変わる
+            if FakeSerial.usb_mode == P.USB_NONE or p[0] > FakeSerial.usb_mode:
+                FakeSerial.usb_mode = p[0]
+            return bytes([0, FakeSerial.usb_mode])
         if ftype == P.CDC_WRITE:
             if not FakeSerial.cdc_open:
                 return bytes([P.ST_NOT_OPEN])
@@ -146,12 +146,12 @@ def test_compressed_roundtrip(dev, kind):
 
 
 def test_old_firmware_is_rejected(dev):
-    FakeSerial.proto = 4
+    FakeSerial.proto = 7
     try:
         with pytest.raises(D.DeviceError, match="古すぎ"):
             dev.ping()
     finally:
-        FakeSerial.proto = 5
+        FakeSerial.proto = 8
 
 
 def test_read_write_roundtrip_sizes(dev):
@@ -185,38 +185,28 @@ def test_gives_up_after_retries(dev):
     assert dev._resp == {}
 
 
-def test_ping_v5_and_v6(dev):
+def test_ping_skips_unknown_trailing_fields(dev):
     st = dev.ping()
-    assert (st.msc_enabled, st.usb_mode, st.cdc_dtr, st.fw_ver) == (True, P.USB_KM_MSC, False, "t")
-    FakeSerial.proto = 6
+    assert (st.proto_ver, st.usb_mounted, st.usb_mode, st.msc_enabled, st.cdc_dtr, st.disk_kib, st.fw_ver) == \
+        (8, True, P.USB_KM_MSC_CDC, True, FakeSerial.cdc_open, 4096, "0.12.0")
+
+
+def test_parse_ping():
+    head = bytes([1, 0, P.USB_NONE, 1]) + struct.pack("<I", 4096)
+    st = D.parse_ping(bytes([8]) + head + b"\x00\x06" + b"0.12.0" + bytes(20))
+    assert (st.proto_ver, st.usb_mounted, st.leds, st.usb_mode, st.msc_enabled, st.media_owner, st.cdc_dtr, st.fw_ver) == \
+        (8, True, 0, P.USB_NONE, False, 1, False, "0.12.0")
+
+
+def test_set_usb_mode_only_goes_up(dev):
+    FakeSerial.usb_mode = P.USB_NONE
     try:
-        st = dev.ping()
-        assert (st.proto_ver, st.usb_mounted, st.msc_enabled, st.usb_mode, st.cdc_dtr, st.disk_kib, st.fw_ver) == \
-            (6, True, True, P.USB_KM_MSC_CDC, True, 4096, "0.10.0")
-        assert dev.cdc_dtr
+        assert dev.ping().usb_mode == P.USB_NONE
+        assert dev.set_usb_mode(P.USB_KM) == P.USB_KM
+        assert dev.set_usb_mode(P.USB_KM_MSC_CDC) == P.USB_KM_MSC_CDC
+        assert dev.set_usb_mode(P.USB_KM_MSC) == P.USB_KM_MSC_CDC  # 下げる要求は今のまま
     finally:
-        FakeSerial.proto = 5
-
-
-def test_ping_v7_skips_unknown_trailing_fields(dev):
-    FakeSerial.proto = 7
-    try:
-        st = dev.ping()
-        assert (st.proto_ver, st.usb_mode, st.cdc_dtr, st.disk_kib, st.fw_ver) == (7, P.USB_KM_MSC_CDC, True, 4096, "0.11.0")
-    finally:
-        FakeSerial.proto = 5
-
-
-def test_parse_ping_versions():
-    head = bytes([1, 0, 2, 1]) + struct.pack("<I", 4096)
-    st = D.parse_ping(bytes([5]) + head + b"0.9.0")
-    assert (st.usb_mode, st.msc_enabled, st.cdc_dtr, st.fw_ver) == (P.USB_KM_MSC, True, False, "0.9.0")
-    st = D.parse_ping(bytes([6]) + head + b"\x01" + b"0.10.2")
-    assert (st.usb_mode, st.cdc_dtr, st.fw_ver) == (2, True, "0.10.2")
-    st = D.parse_ping(bytes([7]) + head + b"\x01\x06" + b"0.11.0")
-    assert (st.proto_ver, st.usb_mounted, st.leds, st.usb_mode, st.media_owner, st.cdc_dtr, st.fw_ver) == \
-        (7, True, 0, 2, 1, True, "0.11.0")
-    assert D.parse_ping(bytes([8]) + head + b"\x00\x06" + b"0.12.0" + bytes(20)).fw_ver == "0.12.0"
+        FakeSerial.usb_mode = P.USB_KM_MSC_CDC
 
 
 def test_cdc_write_chunks_and_busy_retry(dev):

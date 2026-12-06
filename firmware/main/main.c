@@ -1,9 +1,7 @@
 #include <string.h>
 #include "esp_log.h"
-#include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "nvs.h"
 #include "nvs_flash.h"
 #include "ble_link.h"
 #include "cdc_relay.h"
@@ -19,31 +17,7 @@ static const char *TAG = "remkm";
 
 #define LINK_BAUD 4000000
 #define DISK_BYTES (4 * 1024 * 1024)
-#define FW_VERSION "0.11.0"
-
-static usb_mode_t s_usb_mode;
-
-/* USB 構成（MSC_ENABLE の値）。キー名は v5 までの「ストレージ有効」と同じ */
-static usb_mode_t nvs_get_usb_mode(void)
-{
-    nvs_handle_t h;
-    uint8_t v = USB_MODE_KM_MSC; /* 既定: ストレージ有効・CDC なし */
-    if (nvs_open("remkm", NVS_READONLY, &h) == ESP_OK) {
-        nvs_get_u8(h, "msc", &v);
-        nvs_close(h);
-    }
-    return v < USB_MODE_COUNT ? (usb_mode_t)v : USB_MODE_KM_MSC;
-}
-
-static void nvs_set_usb_mode(usb_mode_t mode)
-{
-    nvs_handle_t h;
-    if (nvs_open("remkm", NVS_READWRITE, &h) == ESP_OK) {
-        nvs_set_u8(h, "msc", mode);
-        nvs_commit(h);
-        nvs_close(h);
-    }
-}
+#define FW_VERSION "0.12.0"
 
 static void on_led(uint8_t leds) { link_send(T_EVENT_LED, 0, &leds, 1); }
 
@@ -71,12 +45,6 @@ static bool copy_name(char *name, const uint8_t *p, size_t n)
     memcpy(name, p, n);
     name[n] = 0;
     return true;
-}
-
-static void restart_task(void *arg)
-{
-    vTaskDelay(pdMS_TO_TICKS(100));
-    esp_restart();
 }
 
 /* 応答のデータ（RESP の status の後）。処理関数は link_rx タスクから 1 つずつ呼ばれる */
@@ -133,7 +101,7 @@ static void cmd_ping(uint8_t seq, const uint8_t *p, size_t len)
     s_buf[0] = PROTO_VERSION;
     s_buf[1] = usb_km_mounted();
     s_buf[2] = usb_km_leds();
-    s_buf[3] = s_usb_mode;
+    s_buf[3] = usb_km_mode(); /* 0xFF: USB をまだ始めていない */
     s_buf[4] = storage_owner();
     memcpy(&s_buf[5], &kib, 4);
     s_buf[9] = cdc_relay_dtr();
@@ -142,18 +110,35 @@ static void cmd_ping(uint8_t seq, const uint8_t *p, size_t len)
     link_resp(seq, ST_OK, s_buf, 11 + fl);
 }
 
+/* USB 構成は上げる方向にだけ変える（KM → +ストレージ → +CDC）。下げる要求は今の構成のまま OK を返す。
+ * 下げるには ESP32 を再起動する（構成は保存しないので、起動直後は USB を始めていない） */
 static void cmd_msc_enable(uint8_t seq, const uint8_t *p, size_t len)
 {
     if (p[0] >= USB_MODE_COUNT) {
         link_resp(seq, ST_BAD_REQUEST, NULL, 0);
         return;
     }
-    link_resp(seq, ST_OK, NULL, 0);
-    if (p[0] != s_usb_mode) {
-        nvs_set_usb_mode((usb_mode_t)p[0]);
-        usb_km_release_all();
-        xTaskCreate(restart_task, "restart", 2048, NULL, 1, NULL); /* 再起動で USB を再列挙 */
+    usb_mode_t cur = usb_km_mode();
+    usb_mode_t want = p[0];
+    if (cur != USB_MODE_NONE && cur >= want) {
+        s_buf[0] = cur;
+        link_resp(seq, ST_OK, s_buf, 1);
+        return;
     }
+    if (cur != USB_MODE_NONE && storage_enabled()) {
+        storage_set_owner(MEDIA_LOCAL); /* 付け直す前に ESP32 側へ戻す（リモートからは抜かれたのと同じ） */
+    }
+    usb_km_stop();
+    if (want != USB_MODE_KM && !storage_enabled() && storage_init(DISK_BYTES, on_owner) != ESP_OK) {
+        ESP_LOGE(TAG, "storage init failed; USB without MSC and CDC");
+        want = USB_MODE_KM; /* CDC だけの構成は作らない（スクリプトの置き場所がない） */
+    }
+    esp_err_t err = usb_km_set_mode(want);
+    if (err == ESP_OK && want == USB_MODE_KM_MSC_CDC) {
+        err = cdc_relay_start();
+    }
+    s_buf[0] = usb_km_mode();
+    link_resp(seq, err == ESP_OK ? ST_OK : ST_ERR, s_buf, 1);
 }
 
 static void cmd_media(uint8_t seq, const uint8_t *p, size_t len)
@@ -337,23 +322,17 @@ static const link_cmd_t CMDS[] = {
 
 void app_main(void)
 {
-    esp_err_t err = nvs_flash_init();
+    esp_err_t err = nvs_flash_init(); /* BLE のボンド用 */
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         nvs_flash_erase();
         nvs_flash_init();
     }
     status_led_start();
+    /* USB は手元から MSC_ENABLE が届いてから始める（それまでリモートからは何も見えない）。
+     * 入力のフレームを受ける前にキューを用意しておく */
+    usb_km_init(on_led, on_usb_state);
     link_start(LINK_BAUD, CMDS, sizeof(CMDS) / sizeof(CMDS[0]));
     ESP_LOGI(TAG, "remkm firmware " FW_VERSION);
-
-    s_usb_mode = nvs_get_usb_mode();
-    if (s_usb_mode != USB_MODE_KM && storage_init(DISK_BYTES, on_owner) != ESP_OK) {
-        ESP_LOGE(TAG, "storage init failed; continuing without MSC and CDC");
-        s_usb_mode = USB_MODE_KM; /* CDC だけの構成は作らない（スクリプトの置き場所がない） */
-    }
-    if (usb_km_start(s_usb_mode, on_led, on_usb_state) == ESP_OK && s_usb_mode == USB_MODE_KM_MSC_CDC) {
-        cdc_relay_start();
-    }
     if (ble_link_start() != ESP_OK) {
         ESP_LOGE(TAG, "ble init failed; UART only");
     }

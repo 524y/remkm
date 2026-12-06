@@ -19,7 +19,7 @@ import serial
 from . import protocol as P
 
 DEFAULT_BAUD = 4_000_000
-MIN_PROTO = 5  # 扱うファームの下限（fw 0.8.0、BLE 対応）。それより古いものは書き込み直してもらう
+MIN_PROTO = 8  # 扱うファームの下限（fw 0.12.0、USB は手元が始める）。それより古いものは書き込み直してもらう
 CH343_ID_GLOB = "/dev/serial/by-id/usb-1a86_*"
 
 
@@ -84,30 +84,27 @@ class Status:
     proto_ver: int
     usb_mounted: bool
     leds: int
-    msc_enabled: bool
+    usb_mode: int     # P.USB_KM / USB_KM_MSC / USB_KM_MSC_CDC、USB をまだ始めていなければ P.USB_NONE
     media_owner: int  # 0=local, 1=remote
     disk_kib: int
+    cdc_dtr: bool     # リモートで CDC のポートが開かれている
     fw_ver: str
-    usb_mode: int = P.USB_KM_MSC  # P.USB_KM / USB_KM_MSC / USB_KM_MSC_CDC（v5 は msc_enabled から）
-    cdc_dtr: bool = False         # リモートで CDC のポートが開かれている（v6 以降）
-    # 項目を足すときは既定値付きでここに足し、parse_ping の v7 以降の分岐で読む
+    # 項目を足すときは既定値付きでここに足し、parse_ping で fw_ver の後ろから読む
+
+    @property
+    def msc_enabled(self) -> bool:
+        return self.usb_mode in (P.USB_KM_MSC, P.USB_KM_MSC_CDC)
 
 
 def parse_ping(d: bytes) -> Status:
-    """PING 応答の data を読む（docs/protocol.md の PING 応答）。
-    v7 からは fw_ver に長さが付き、項目は後ろに足していく。知らない後続の項目は読み飛ばす。"""
+    """PING 応答の data を読む（docs/protocol.md の PING 応答。v7 以降の形）。
+    項目は fw_ver の後ろに足していく。知らない後続の項目は読み飛ばす。"""
     ver, mounted, leds, mode, owner = d[:5]
     (kib,) = struct.unpack("<I", d[5:9])
-    dtr = False
-    if ver >= 7:
-        dtr, n = bool(d[9]), d[10]
-        fw = d[11:11 + n]
-        # 後ろに足した項目はここで d[11 + n:] から読む（短ければ既定値のまま）
-    elif ver == 6:  # fw_ver が末尾で長さなし
-        dtr, fw = bool(d[9]), d[10:]
-    else:  # v5: usb_mode の位置は msc_enabled（0/1）、cdc_dtr なし
-        mode, fw = (P.USB_KM_MSC if mode else P.USB_KM), d[9:]
-    return Status(ver, bool(mounted), leds, mode != P.USB_KM, owner, kib, fw.decode(errors="replace"), mode, dtr)
+    dtr, n = bool(d[9]), d[10]
+    fw = d[11:11 + n]
+    # 後ろに足した項目はここで d[11 + n:] から読む（短ければ既定値のまま）
+    return Status(ver, bool(mounted), leds, mode, owner, kib, dtr, fw.decode(errors="replace"))
 
 
 class FsEntry(NamedTuple):
@@ -168,7 +165,7 @@ class Device:
         self.on_disconnect = on_disconnect  # on_disconnect(理由) を受信スレッドから呼ぶ（close() では呼ばない）
         self.closed: str | None = None      # 受信が止まった理由（止まっていなければ None）
         self.leds = 0
-        self.cdc_dtr = False  # PING（v6 以降）と EVENT_CDC_STATE で更新
+        self.cdc_dtr = False  # PING と EVENT_CDC_STATE で更新
         self.proto_ver: int | None = None
         self._stop = False
         self._thread = threading.Thread(target=self._rx_loop, daemon=True)
@@ -360,17 +357,14 @@ class Device:
             raise DeviceError(f"ESP32 のファームが古すぎます（fw {st.fw_ver}、プロトコル v{st.proto_ver}。"
                               f"v{MIN_PROTO} 以降が必要）。firmware/ を書き込み直してください")
         self.proto_ver = st.proto_ver
-        if st.proto_ver >= 6:
-            self.cdc_dtr = st.cdc_dtr
+        self.cdc_dtr = st.cdc_dtr
         return st
 
-    def msc_enable(self, enable: bool) -> None:
-        self.set_usb_mode(P.USB_KM_MSC if enable else P.USB_KM)
-
-    def set_usb_mode(self, mode: int) -> None:
-        """USB 構成を変える（P.USB_KM / USB_KM_MSC / USB_KM_MSC_CDC）。変われば ESP32 が再起動して USB を再列挙する。
-        CDC 付き（2）は v6 以降。"""
-        self.request(P.MSC_ENABLE, bytes([mode]))
+    def set_usb_mode(self, mode: int) -> int:
+        """USB を始める・構成を上げる（P.USB_KM / USB_KM_MSC / USB_KM_MSC_CDC）。実際の構成を返す。
+        構成は上げる方向にだけ変わり、今より低い mode を渡しても今のまま（下げるには ESP32 を再起動する）。
+        上げるときはリモートで USB が一度抜けて付き直す（応答はその後。1 秒ほどかかる）。"""
+        return self.request(P.MSC_ENABLE, bytes([mode]), timeout=10.0)[0]
 
     # --- CDC（v6 以降、USB 構成が CDC 付きのとき） ------------------------
     def cdc_write(self, data: bytes, timeout: float = 5.0) -> None:

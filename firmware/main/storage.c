@@ -134,7 +134,7 @@ uint32_t storage_size_kib(void) { return s_kib; }
 
 media_owner_t storage_owner(void)
 {
-    tinyusb_msc_mount_point_t mp = TINYUSB_MSC_STORAGE_MOUNT_USB;
+    tinyusb_msc_mount_point_t mp = TINYUSB_MSC_STORAGE_MOUNT_APP; /* ストレージがなければ local（リモートには何も見せていない） */
     if (s_msc) {
         tinyusb_msc_get_storage_mount_point(s_msc, &mp);
     }
