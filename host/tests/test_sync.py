@@ -270,3 +270,58 @@ def test_local_names_not_allowed_on_fat_are_skipped(tmp_path):
 
 def test_conflict_name_hidden_file():
     assert S.conflict_name(".bashrc", 0).startswith(".bashrc (conflict ")
+
+
+# --- 固定ファイル（リモート用のスクリプト） -------------------------------------------
+FIXED = {"remkm.cmd": b"@echo off\r\n", "clip.ps1": b"\xef\xbb\xbf# ps\r\n"}
+
+
+def test_fixed_files_placed_and_not_synced(tmp_path):
+    loc = S.LocalStore(str(tmp_path))
+    write(tmp_path, "a.txt", b"A")
+    write(tmp_path, "CLIP.ps1", b"local file with a reserved name")
+    st = FakeStorage({"s.txt": b"S"})
+    res = S.reconcile(st, loc, prefer="local", fixed=FIXED)
+    assert st.files == {"a.txt": b"A", "s.txt": b"S", **FIXED}
+    assert "CLIP.ps1" in res.skipped and "CLIP.ps1" not in res.to_storage
+    # 手元へは持ってこない（手元の同名ファイルもそのまま）
+    assert local_files(tmp_path) == {"a.txt": b"A", "s.txt": b"S", "CLIP.ps1": b"local file with a reserved name"}
+    # 2 回目: 変わっていなければ読まず・書かない
+    n, st.reads = st.n, []
+    res = S.reconcile(st, loc, prefer="storage", fixed=FIXED)
+    assert st.n == n and st.reads == [] and not res.changed()
+
+
+def test_fixed_files_rewritten_when_changed(tmp_path):
+    loc = S.LocalStore(str(tmp_path))
+    st = FakeStorage()
+    S.reconcile(st, loc, prefer="local", fixed=FIXED)
+    st.write("clip.ps1", b"edited on the remote")  # リモートで書き換えられた
+    res = S.reconcile(st, loc, prefer="storage", fixed=FIXED)
+    assert st.files["clip.ps1"] == FIXED["clip.ps1"] and local_files(tmp_path) == {} and not res.changed()
+    new = dict(FIXED, **{"clip.ps1": b"v2"})  # 手元アプリの更新
+    S.reconcile(st, loc, prefer="local", fixed=new)
+    assert st.files["clip.ps1"] == b"v2"
+
+
+def test_fixed_files_after_storage_reset(tmp_path):
+    loc = S.LocalStore(str(tmp_path))
+    st = FakeStorage()
+    S.reconcile(st, loc, prefer="local", fixed=FIXED)
+    st2 = FakeStorage()  # リセットで空
+    S.reconcile(st2, loc, prefer="storage", fixed=FIXED)
+    assert st2.files == FIXED
+
+
+def test_fixed_none_removes(tmp_path):
+    loc = S.LocalStore(str(tmp_path))
+    st = FakeStorage()
+    S.reconcile(st, loc, prefer="local", fixed=FIXED)
+    S.reconcile(st, loc, prefer="local", fixed={n: None for n in FIXED})
+    assert st.files == {} and local_files(tmp_path) == {}
+
+
+def test_pull_excludes(tmp_path):
+    dev = FakeDevice({"a.txt": b"A", "clip.ps1": b"x"}, owner=0)
+    res = S.pull(dev, str(tmp_path), exclude=("Clip.ps1",))
+    assert res.copied == ["a.txt"] and local_files(tmp_path) == {"a.txt": b"A"}

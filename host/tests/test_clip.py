@@ -166,6 +166,7 @@ def test_messages():
     assert "版が違います" in notes(s.feed(b"HELLO\n", 0))[0]
     assert s.feed(b"EJECT_FAIL file is open\n", 0) == [C.EjectFailed("file is open")]
     assert s.feed(b"EJECT_FAIL\n", 0) == [C.EjectFailed("理由不明")]
+    assert s.feed(b"EJECT_NONE drive not found\n", 0) == [C.EjectFailed("drive not found", none=True)]
     # 切断で GET・読みかけの行を捨てる
     s.pull(0)
     s.feed(C.encode_clip("x")[:-1], 0)

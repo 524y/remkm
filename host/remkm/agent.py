@@ -48,6 +48,7 @@ from . import protocol as P
 from . import clip
 from . import clipboard
 from . import sync
+from . import winscript
 from .clipboard import ClipShare
 from .device import Device, DeviceError
 from .translate import (ComboDetector, HotkeyDetector, KeyboardState, PointerTranslator, SharedButtons, TouchpadTranslator,
@@ -106,6 +107,7 @@ class StorageFollower:
         self.media_owner: int | None = None  # EVENT_MEDIA で知った media（取り出しの完了待ち用）
         self.ejecting = False
         self.eject_fail: str | None = None
+        self.eject_none = False  # eject_fail は EJECT_NONE（取り出すものがない）
         self.held = False  # 取り出せなかったのでリモートに見せたままにしている
         self.last_eject: str | None = None  # 直前の _eject の結果（確認用）
         self.thread = threading.Thread(target=self._loop, daemon=True)
@@ -122,14 +124,16 @@ class StorageFollower:
             self.media_owner = owner
             self.cv.notify_all()
 
-    def on_eject_fail(self, reason: str) -> None:
-        """リモートのスクリプトが EJECT_FAIL を返した（ClipShare のスレッドから）。"""
+    def on_eject_fail(self, reason: str, none: bool = False) -> None:
+        """リモートのスクリプトが EJECT_FAIL（none: EJECT_NONE）を返した（ClipShare のスレッドから）。"""
         with self.cv:
             if self.ejecting:
                 self.eject_fail = reason
+                self.eject_none = none
                 self.cv.notify_all()
                 return
-        notify(f"リモートでストレージを取り出せませんでした: {reason}")
+        if not none:
+            notify(f"リモートでストレージを取り出せませんでした: {reason}")
 
     def stop(self, timeout: float = 60.0) -> bool:
         """同期スレッドを止める（実行中の同期は終わるまで待つ。未処理の切替は捨てる）。止まれば True。"""
@@ -180,13 +184,15 @@ class StorageFollower:
                     self.busy = False
 
     def _eject(self, dev) -> str:
-        """リモートで取り出してもらう。ok / fail（EJECT_FAIL）/ timeout / skip（頼めない・不要）/ abort（逆向きの切替が来た）"""
+        """リモートで取り出してもらう。ok / fail（EJECT_FAIL）/ none（EJECT_NONE: ドライブが見えていない）/
+        timeout / skip（頼めない・不要）/ abort（逆向きの切替が来た）"""
         clip = self.agent.clip
         if clip is None or not clip.session.connected or dev.ping().media_owner != 1:
             return "skip"
         with self.cv:
             self.media_owner = 1
             self.eject_fail = None
+            self.eject_none = False
             self.ejecting = True
         try:
             if not clip.eject():
@@ -197,7 +203,7 @@ class StorageFollower:
                     if self.media_owner == 0:
                         return "ok"
                     if self.eject_fail is not None:
-                        return "fail"
+                        return "none" if self.eject_none else "fail"
                     if self.target is True:
                         return "abort"
                     left = end - time.monotonic()
@@ -233,10 +239,14 @@ class StorageFollower:
                 notify("リモートのスクリプトが取り出しに応答しないため、ストレージを強制的に切り替えます")
             elif r == "ok" and self.agent.args.verbose:
                 print(f"storage: リモートで取り出しました {time.monotonic() - t:.1f}s", flush=True)
+            elif r == "none" and self.agent.args.verbose:
+                print(f"storage: リモートにドライブが見えていません（{self.eject_fail}）", flush=True)
         t0 = time.monotonic()
         dev.media(False)  # remote 中は FS を触れない。リモート側からは「メディアなし」になる
+        # リモート用のスクリプトは CDC のある構成のときだけ置く（同期の対象外）
+        fixed = winscript.fixed(dev.ping().usb_mode == P.USB_KM_MSC_CDC)
         res = sync.reconcile(sync.DeviceStore(dev), sync.LocalStore(self.directory),
-                             prefer="local" if remote else "storage")
+                             prefer="local" if remote else "storage", fixed=fixed)
         dt = time.monotonic() - t0
         if res.changed() or res.conflicts or not res.trusted:
             extra = "" if res.trusted else "（ストレージが初期化されていたので削除は反映せず）"
@@ -244,7 +254,7 @@ class StorageFollower:
         elif self.agent.args.verbose:
             print(f"storage sync: 変更なし {dt:.1f}s（読んだファイル {res.reads}）", flush=True)
         for name in res.skipped:
-            print(f"storage sync: 対象外 {name!r}（サブディレクトリ / FAT に置けない名前）", flush=True)
+            print(f"storage sync: 対象外 {name!r}（サブディレクトリ / FAT に置けない名前 / リモート用スクリプトと同じ名前）", flush=True)
         with self.cv:
             if self.target is not None and self.target != remote:
                 return  # 同期中に逆向きの切替が来た。次の _apply に任せる
@@ -342,10 +352,10 @@ class Agent:
         if self.remote:
             self.set_remote(False, reason="デバイス切断")
 
-    def on_eject_fail(self, reason: str) -> None:
+    def on_eject_fail(self, reason: str, none: bool = False) -> None:
         if self.storage:
-            self.storage.on_eject_fail(reason)
-        else:
+            self.storage.on_eject_fail(reason, none)
+        elif not none:
             notify(f"リモートでストレージを取り出せませんでした: {reason}")
 
     def on_device_event(self, ftype: int, payload: bytes) -> None:

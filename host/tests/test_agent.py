@@ -17,9 +17,10 @@ class FakeDevice:
 
     proto_ver = 5
 
-    def __init__(self, files=None, owner=1):
+    def __init__(self, files=None, owner=1, usb_mode=1):
         self.files = dict(files or {})
         self.owner = owner
+        self.usb_mode = usb_mode
         self.media_calls: list[bool] = []
         self.focus_calls: list[int] = []
         self.closed = False
@@ -53,7 +54,7 @@ class FakeDevice:
         del self.files[name]
 
     def ping(self):
-        return SimpleNamespace(media_owner=self.owner)
+        return SimpleNamespace(media_owner=self.owner, usb_mode=self.usb_mode)
 
     def focus(self, target):
         self.focus_calls.append(target)
@@ -73,7 +74,10 @@ class FakeAgent:
 
 
 class FakeClip:
-    """ClipShare の代わり（リモートのスクリプト）。reply: ok=取り出す（EVENT_MEDIA）/ fail=EJECT_FAIL / none=応答なし"""
+    """ClipShare の代わり（リモートのスクリプト）。
+
+    reply: ok=取り出す（EVENT_MEDIA）/ fail=EJECT_FAIL / absent=EJECT_NONE（ドライブが見えない）/ none=応答なし
+    """
 
     def __init__(self, dev, reply="ok", connected=True):
         self.dev = dev
@@ -92,6 +96,8 @@ class FakeClip:
             threading.Timer(0.05, done).start()
         elif self.reply == "fail":
             threading.Timer(0.05, lambda: f.on_eject_fail("file is open")).start()
+        elif self.reply == "absent":
+            threading.Timer(0.05, lambda: f.on_eject_fail("drive not found", True)).start()
         return True
 
 
@@ -165,12 +171,12 @@ def test_finish_waits_for_running_sync(tmp_path, monkeypatch):
     orig = S.reconcile
     calls = []
 
-    def slow(storage, local, prefer):
+    def slow(storage, local, prefer, fixed=None):
         calls.append(prefer)
         if len(calls) == 1:
             started.set()
             assert release.wait(5)
-        return orig(storage, local, prefer)
+        return orig(storage, local, prefer, fixed)
 
     monkeypatch.setattr(S, "reconcile", slow)
     f = A.StorageFollower(FakeAgent(dev), str(tmp_path))
@@ -282,4 +288,36 @@ def test_eject_aborted_by_switch_back(tmp_path, monkeypatch):
     while time.monotonic() < deadline and not (clip.ejects and dev.media_calls[-1:] == [True]):
         time.sleep(0.02)
     assert clip.ejects == 1 and dev.media_calls == [False, True] and dev.owner == 1
+    f.stop()
+
+
+def test_eject_none_switches_without_waiting(tmp_path, monkeypatch):
+    """EJECT_NONE: リモートにドライブが見えていない。通知せず、タイムアウトを待たずに local にして同期する。"""
+    msgs = []
+    monkeypatch.setattr(A, "notify", msgs.append)
+    monkeypatch.setattr(A, "EJECT_TIMEOUT", 5)
+    dev = FakeDevice({"r.txt": b"r"}, owner=1)
+    f, clip = follower(tmp_path, dev, "absent")
+    t = time.monotonic()
+    f._apply(False)
+    assert time.monotonic() - t < 2
+    assert f.last_eject == "none" and not f.held and dev.owner == 0
+    assert local_files(tmp_path) == {"r.txt": b"r"}
+    assert not any("取り出せません" in m for m in msgs), msgs
+    f.stop()
+
+
+def test_scripts_placed_only_with_cdc(tmp_path):
+    """USB 構成が cdc なら Windows 用スクリプトをストレージに置き、手元には持ってこない。cdc でなければ消す。"""
+    from remkm import winscript
+    dev = FakeDevice({}, owner=0, usb_mode=2)
+    f = A.StorageFollower(FakeAgent(dev), str(tmp_path))
+    f._apply(True)
+    for n in winscript.NAMES:
+        assert dev.files[n] == winscript.load(n)
+    assert local_files(tmp_path) == {}
+    dev.usb_mode = 1
+    f._apply(False)
+    assert not any(n in dev.files for n in winscript.NAMES)
+    assert local_files(tmp_path) == {}
     f.stop()

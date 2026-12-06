@@ -26,6 +26,7 @@ from evdev import ecodes as e  # noqa: E402
 
 from remkm import keymap  # noqa: E402
 from remkm import sync  # noqa: E402
+from remkm import winscript  # noqa: E402
 from remkm import protocol as P  # noqa: E402
 from remkm.device import CH343_ID_GLOB, Device, DeviceError  # noqa: E402
 
@@ -656,6 +657,7 @@ class FakeScript:
         self.text = text
         self.auto = auto
         self.eject_fail = eject_fail  # EJECT に EJECT_FAIL で答える（None なら udisks で本当に取り出す）
+        self.eject_none = False  # EJECT に EJECT_NONE で答える（ドライブが見えていないふり）
         self.msgs: list[tuple[str, str]] = []
         self.reader = C.LineReader()
         self.stop = False
@@ -676,6 +678,8 @@ class FakeScript:
                     self.send(self.C.encode_clip(self.text))
                 elif cmd == "CLIP":
                     self.text = self.C.decode_clip(arg)
+                elif cmd == "EJECT" and self.eject_none:
+                    self.send(self.C.encode("EJECT_NONE", "drive not found"))
                 elif cmd == "EJECT":
                     why = self.eject_fail or udisks_eject()
                     if why:
@@ -905,6 +909,18 @@ def test_agent_eject(dev: Device) -> None:
                   and ag.storage.last_eject == "ok" and dev.ping().media_owner == 0, str(ag.storage.last_eject))
             check("eject: remote sees no media", wait_for(lambda: msc_size() == 0))
             check("eject: synced", dev.fs_read(name) == b"before eject")
+            check("scripts placed (cdc), not in sync dir",
+                  all(dev.fs_read(n) == winscript.load(n) for n in winscript.NAMES)
+                  and not any(os.path.exists(os.path.join(d, n)) for n in winscript.NAMES))
+            # EJECT_NONE（リモートにドライブが見えていない）: 待たずに ESP32 側で local にする
+            ok = to_remote(ag)
+            script.eject_none = True
+            t = time.time()
+            ag.storage.request(False)
+            ok = ok and settle(ag.storage)
+            check("EJECT_NONE: local without waiting", ok and ag.storage.last_eject == "none"
+                  and dev.ping().media_owner == 0 and time.time() - t < A.EJECT_TIMEOUT, str(ag.storage.last_eject))
+            script.eject_none = False
             # 取り出せない（ファイルを開いている）: リモートに見せたまま、同期しない
             ok = to_remote(ag)
             with open(os.path.join(d, name), "wb") as f:
@@ -941,10 +957,11 @@ def test_agent_eject(dev: Device) -> None:
             ag.clip.stop()
             dev.on_event = None
             dev.media(False)
-            try:
-                dev.fs_delete(name)
-            except DeviceError:
-                pass
+            for n in (name, *winscript.NAMES):
+                try:
+                    dev.fs_delete(n)
+                except DeviceError:
+                    pass
             if marker0:
                 store.write_marker(marker0)
             else:

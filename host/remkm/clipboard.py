@@ -149,7 +149,7 @@ class ClipShare:
     """リモートのスクリプトとクリップボードをやり取りする（別スレッド。入力の処理を止めない）。
 
     get_dev: 今の Device（無ければ None）を返す関数。notify: 利用者への通知。
-    on_eject_fail: リモートが EJECT_FAIL を返したとき理由を渡して呼ぶ（None なら通知だけ）。
+    on_eject_fail: リモートが EJECT_FAIL / EJECT_NONE を返したとき (理由, none) を渡して呼ぶ（None なら通知だけ）。
     Device の受信スレッドからは on_device_event、入力のスレッドからは push / pull / connected / disconnected、
     ストレージの同期スレッドからは eject を呼ぶ。
     """
@@ -289,8 +289,8 @@ class ClipShare:
                     self.notify(f"クリップボード: 手元に設定できませんでした: {ex}")
             elif isinstance(a, C.EjectFailed):
                 if self.on_eject_fail:
-                    self.on_eject_fail(a.reason)
-                else:
+                    self.on_eject_fail(a.reason, a.none)
+                elif not a.none:
                     self.notify(f"リモートでストレージを取り出せませんでした: {a.reason}")
             elif isinstance(a, C.Notify):
                 if not a.quiet:

@@ -104,3 +104,6 @@ cd host && ../.venv/bin/python -m remkm.cli ping
 - BLE は接続間隔 15 ms で、往復約 30 ms・転送約 60 KiB/s が上限（ウィンドウを 8 にしても同じ）
 - この PC の KDE Plasma 6.6 + wl-clipboard 2.2.1 では `wl-paste --watch` が使えない（「wlroots data-control が要る」で終わる）。
   単発の `wl-paste` / `wl-copy` は使える。変化の検出は Klipper の D-Bus シグナル `clipboardHistoryUpdated`（1 回の変化で 2 回来る）
+- Windows の COM ポート（usbser）は、外れたデバイスを開いたままだと SERIALCOMM に古い登録が残り、`GetPortNames()` に同じ
+  COM 名が 2 つ出る（消えたことを名前で検出できない）。`clip.ps1` は `QueryDosDevice` の行き先の変化で検出し、
+  `SerialPort.Dispose` が残すハンドルは開いた直後に取り出しておいて自分で閉じる

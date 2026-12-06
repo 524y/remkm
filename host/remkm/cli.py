@@ -30,6 +30,7 @@ import time
 from .device import Device
 from . import keymap
 from . import sync
+from . import winscript
 
 
 def main(argv=None) -> int:
@@ -119,7 +120,7 @@ def main(argv=None) -> int:
         elif a.cmd == "pull":
             directory = a.dir or sync.default_dir()
             t0 = time.monotonic()
-            res = sync.pull(dev, directory, keep_local=a.keep_local)
+            res = sync.pull(dev, directory, keep_local=a.keep_local, exclude=winscript.NAMES)
             dt = time.monotonic() - t0
             for name in res.copied:
                 print(name)

@@ -11,6 +11,9 @@
 状態ファイルに記録し、次回 stamp が同じファイルは読まずに前回のハッシュを使う。
 FAT の日時は 2 秒単位なので、2 秒以内に同じサイズで書き換えられると変更を見逃しうる。
 
+固定ファイル（fixed）: リモート用のスクリプトなど、手元アプリがストレージに置くファイル。同期の対象外で、
+手元ディレクトリの同名のファイルは扱わない（対象外）。内容が違えば上書きし、値が None なら消す。
+
 ストアは list() -> {name: Meta}, read(name), write(name, data, mtime), delete(name) を持つ。
 """
 
@@ -182,10 +185,13 @@ class PullResult:
     nbytes: int = 0
 
 
-def pull_files(src, dst: LocalStore) -> PullResult:
-    """src（ストレージ）の全ファイルを dst へ上書きコピーする。"""
+def pull_files(src, dst: LocalStore, exclude=()) -> PullResult:
+    """src（ストレージ）の全ファイルを dst へ上書きコピーする。exclude の名前（固定ファイル）は持ってこない。"""
     res = PullResult()
+    ex = {n.casefold() for n in exclude}
     for name, meta in sorted(src.list().items()):
+        if name.casefold() in ex:
+            continue
         if not local_name_ok(name):
             res.skipped.append(name)
             continue
@@ -196,13 +202,13 @@ def pull_files(src, dst: LocalStore) -> PullResult:
     return res
 
 
-def pull(dev: Device, directory: str, keep_local: bool = False) -> PullResult:
+def pull(dev: Device, directory: str, keep_local: bool = False, exclude=()) -> PullResult:
     """media を local にしてストレージの全ファイルを directory へコピーし、元が remote なら戻す。"""
     was_remote = dev.ping().media_owner == 1
     if was_remote:
         dev.media(False)
     try:
-        return pull_files(DeviceStore(dev), LocalStore(directory))
+        return pull_files(DeviceStore(dev), LocalStore(directory), exclude)
     finally:
         if was_remote and not keep_local:
             dev.media(True)
@@ -268,13 +274,18 @@ def plan(a: dict[str, str], b: dict[str, str], base: dict[str, str] | None):
 
 
 class _Snap:
-    """ストアのハッシュ一覧。stamp が前回と同じファイルは読まない。読んだ内容はコピーに再利用する。"""
+    """ストアのハッシュ一覧。stamp が前回と同じファイルは読まない。読んだ内容はコピーに再利用する。
 
-    def __init__(self, store, known: dict[str, tuple[list, str]] | None = None):
+    exclude（casefold した名前）のファイルは扱わない（excluded に入れる）。
+    """
+
+    def __init__(self, store, known: dict[str, tuple[list, str]] | None = None, exclude: set[str] = frozenset()):
         self.store = store
         self.data: dict[str, bytes] = {}
         self.hashes: dict[str, str] = {}
-        self.meta = store.list()
+        self.all_meta = store.list()
+        self.meta = {n: m for n, m in self.all_meta.items() if n.casefold() not in exclude}
+        self.excluded = sorted(n for n in self.all_meta if n not in self.meta)
         self.read_count = 0
         for name, m in self.meta.items():
             k = (known or {}).get(name)
@@ -313,11 +324,14 @@ def save_state(directory: str, state: dict) -> None:
     os.replace(tmp, os.path.join(directory, STATE_FILE))
 
 
-def reconcile(storage, local: LocalStore, prefer: str) -> SyncResult:
+def reconcile(storage, local: LocalStore, prefer: str, fixed: dict[str, bytes | None] | None = None) -> SyncResult:
     """ストレージと手元をそろえる。prefer は衝突時に採用する側（"storage" / "local"）。
 
     storage は DeviceStore 互換（read_marker / write_marker を持つ）。
+    fixed: ストレージに置く固定ファイル {名前: 内容}（None なら消す）。同期の対象外（モジュールの説明）。
     """
+    fixed = fixed or {}
+    reserved = {n.casefold() for n in fixed}
     assert prefer in ("storage", "local")
     directory = local.root
     state = load_state(directory)
@@ -330,10 +344,10 @@ def reconcile(storage, local: LocalStore, prefer: str) -> SyncResult:
     def known(side: str) -> dict[str, tuple[list, str]]:
         return {n: (v[side], v["sha256"]) for n, v in files.items() if v.get(side)}
 
-    s = _Snap(storage, known("storage") if trusted else None)
-    loc = _Snap(local, known("local"))
+    s = _Snap(storage, known("storage") if trusted else None, reserved)
+    loc = _Snap(local, known("local"), reserved)
     a, b = (s, loc) if prefer == "storage" else (loc, s)
-    res = SyncResult(trusted=trusted, skipped=list(local.skipped))
+    res = SyncResult(trusted=trusted, skipped=list(local.skipped) + loc.excluded)
     res.skipped += [n for n in s.hashes if not local_name_ok(n)]
     for n in res.skipped:
         s.hashes.pop(n, None)
@@ -368,13 +382,18 @@ def reconcile(storage, local: LocalStore, prefer: str) -> SyncResult:
             copy(a, b, name)
             res.conflicts.append(cname)
     res.reads = s.read_count
+    fixed_state = _place_fixed(storage, s, fixed, state.get("fixed", {}) if trusted else {})
 
     new_id = sid if trusted else (sid or uuid.uuid4().hex)
     if marker != new_id:
         storage.write_marker(new_id)
     # 書き込み後の stamp を記録する（次回、変わっていないファイルを読まずに済ませる）
     lmeta = local.list() if res.changed() or res.conflicts else loc.meta
-    smeta = storage.list() if res.changed() or res.conflicts else s.meta
+    s_changed = res.changed() or res.conflicts or fixed_state is None
+    smeta = storage.list() if s_changed else s.all_meta
+    if fixed_state is None:
+        fixed_state = {n: {"sha256": sha256(d), "storage": list(smeta[n].stamp)}
+                       for n, d in fixed.items() if d is not None and n in smeta and smeta[n].stamp is not None}
     out = {}
     for n, h in loc.hashes.items():
         if n not in lmeta:
@@ -384,5 +403,38 @@ def reconcile(storage, local: LocalStore, prefer: str) -> SyncResult:
         if sm is not None and sm.stamp is not None and s.hashes.get(n) == h:
             e["storage"] = list(sm.stamp)
         out[n] = e
-    save_state(directory, {"storage_id": new_id, "files": out})
+    save_state(directory, {"storage_id": new_id, "files": out, "fixed": fixed_state})
     return res
+
+
+def _place_fixed(storage, s: _Snap, fixed: dict[str, bytes | None], known: dict) -> dict | None:
+    """固定ファイルを置く・消す。書き換えなければ状態（{名前: {sha256, storage}}）を、書き換えたら None を返す。
+
+    前回置いたときの stamp と内容のハッシュが同じなら読まずに済ませる。
+    """
+    on_storage = {n.casefold(): n for n in s.excluded}
+    out = {}
+    wrote = False
+    for name, data in fixed.items():
+        cur = on_storage.get(name.casefold())
+        if data is None:
+            if cur is not None:
+                storage.delete(cur)
+                wrote = True
+            continue
+        h = sha256(data)
+        m = s.all_meta.get(cur) if cur else None
+        k = known.get(name)
+        if cur == name and m is not None and m.stamp is not None and k and k.get("sha256") == h \
+                and k.get("storage") == list(m.stamp):
+            out[name] = k
+            continue
+        if cur == name and m is not None and m.size == len(data) and sha256(storage.read(name)) == h:
+            if m.stamp is not None:
+                out[name] = {"sha256": h, "storage": list(m.stamp)}
+            continue
+        if cur is not None and cur != name:  # 大文字小文字だけ違う名前で残っている
+            storage.delete(cur)
+        storage.write(name, data, None)
+        wrote = True
+    return None if wrote else out

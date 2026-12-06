@@ -9,6 +9,7 @@
   GET               手元 →  リモートのクリップボードを CLIP で送ってほしい（manual のホットキー）
   EJECT             手元 →  ストレージを取り出してほしい（ローカルへ戻る前。取り出せば ESP32 が EVENT_MEDIA を送る）
   EJECT_FAIL <理由> → 手元  取り出せなかった（ファイルを開いている等）
+  EJECT_NONE <理由> → 手元  取り出すものがない（ドライブが見えていない）。待たずに切り替えてよい
   PING / PONG       両方    生存確認
 
 ClipSession は I/O をしない。入力（接続・受信・ホットキー・手元の変化）を受けて、
@@ -133,6 +134,7 @@ class SetLocal:
 @dataclass(frozen=True)
 class EjectFailed:
     reason: str
+    none: bool = False  # EJECT_NONE（取り出すものがない。失敗ではない）
 
 
 @dataclass(frozen=True)
@@ -244,6 +246,8 @@ class ClipSession:
             return self._clip(arg, now)
         if cmd == "EJECT_FAIL":
             return [EjectFailed(arg or "理由不明")]
+        if cmd == "EJECT_NONE":
+            return [EjectFailed(arg or "ドライブなし", none=True)]
         return []  # PONG・知らないメッセージ
 
     def _clip(self, arg: str, now: float) -> list:
