@@ -37,6 +37,9 @@ idf.py -p /dev/serial/by-id/usb-1a86_USB_Single_Serial_*-if00 -b 921600 flash
 - ESP32 のネイティブ USB 側 → リモート PC
 - ESP32 の COM 側 → 手元 PC（BLE で使うなら、ペアリング後は外してよい）
 
+ESP32 は電源を入れただけでは USB を始めないので、この時点ではリモートから何も見えない（LED は赤）。
+手元アプリが接続したときに始まる（→ [USB 構成](#usb-構成)）。
+
 ### 3. 手元アプリを起動する
 
 ```sh
@@ -46,6 +49,9 @@ cd host && ../.venv/bin/python -m remkm.agent
 
 入力デバイスを読むため、ユーザーが `input` グループに入っている必要がある
 （入ったばかりで再ログイン前なら `sg input -c "../.venv/bin/python -m remkm.agent"`）。
+
+終了は、手元操作中に端末で Ctrl+C（リモート操作中はキーボードを独占しているので、先に手元へ戻す）か SIGTERM。
+ESP32 が抜けても手元アプリは終了せず、つながり直すのを待つ（3 秒ごとに再試行）。
 
 ## 使い方
 
@@ -58,13 +64,16 @@ cd host && ../.venv/bin/python -m remkm.agent
 | 右 Ctrl＋右 Alt＋C | 手元のクリップボードをリモートへ（切り替えない） |
 | 右 Ctrl＋右 Alt＋V | リモートのクリップボードを手元へ（切り替えない） |
 
+キーは `--hotkey`・`--clip-push-key`・`--clip-pull-key` で変えられる（タップの間隔は `--hotkey-window`、既定 0.4 秒）。
+
 - リモート操作中は手元の入力デバイスを独占する（手元には入力されない）
 - アプリの終了や ESP32 の切断時は、自動で手元に戻る
-- タッチパッド: 1 本指で移動、2 本指でスクロール、押し込みでクリック（タップは未対応）
+- タッチパッド: 1 本指で移動、2 本指でスクロール（ナチュラルスクロール）、押し込みでクリック（タップは未対応）
 - TrackPoint: 中ボタン＋移動でスクロール
-- 音量・再生・明るさなどのマルチメディアキーも送れる
+- 音量・再生・明るさなどのマルチメディアキーも送れる。マイクミュート・画面切替キーは `--remote-os` で送り方を選ぶ
 - **文字列の送信**: 手元操作中に、手元アプリの端末に 1 行打って Enter するとリモートにキー入力する
-  （ASCII のみ。リモートの IME はオフにしておく）
+  （行末の Enter は送らない。空行で Enter だけ送る。ASCII のみで、リモートのキー配列を `--remote-layout` で合わせる。
+  リモートの IME はオフにしておく）
 
 ### ファイルの受け渡し（ストレージ）
 
@@ -78,17 +87,31 @@ cd host && ../.venv/bin/python -m remkm.agent
 削除も反映する。両側で同じファイルを変えていたら、片方を `名前 (conflict 日時).拡張子` として残す。
 対象はルート直下のファイルだけ。
 
-リモートで書き込んだら、手元へ戻る前に保存を終え、できれば「取り出し」しておく
-（クリップボード共有のスクリプトが動いていれば、手元アプリが自動で取り出す）。
+リモートで書き込んだら、手元へ戻る前に保存を終え、できれば「取り出し」しておく。
+リモートでスクリプト（→ [クリップボード共有](#クリップボード共有windows-のリモート)）が動いていれば、手元へ戻るときに
+手元アプリが自動で取り出す（`--clip off` でも行う）。ファイルを開いているなどで取り出せなかったときは、
+ストレージをリモートに見せたまま同期せず、通知を出す。
+
+終了時は最後に同期してから `--on-exit` に従う（既定 `local`: リモートからは見えなくなる）。
+切り替えに合わせず手で操作するなら `--no-sync` で起動し、`remkm.cli media` / `pull` を使う。
 
 ### クリップボード共有（Windows のリモート）
 
-1. USB 構成を CDC 付きにする（手元アプリの既定。`--usb-mode on` などで起動していたら、`--usb-mode cdc` で起動し直す）
-2. 同期すると、ストレージに `remkm.cmd` が置かれる。リモートでこれをダブルクリックする
-   （インストール・管理者権限は不要。止めるときはウィンドウを閉じる）
+1. USB 構成を `cdc` にする（手元アプリの既定。`--usb-mode on` などで起動していたら、`--usb-mode cdc` で起動し直せば上がる）
+2. 同期すると、ストレージに `remkm.cmd` と `clip.ps1` が置かれる。リモートで `remkm.cmd` をダブルクリックする
+   （インストール・管理者権限は不要。止めるときはウィンドウを閉じる）。ESP32 を抜き差ししても、動いたままなら自動でつながり直す
 
-既定では上のホットキーのときだけ送る。`--clip auto` でコピーのたびに自動で送る。共有できるのはテキストだけ。
-手元の PC には wl-clipboard（Wayland）か xclip（X11）が必要。
+`--clip` で共有のしかたを選ぶ。
+
+| `--clip` | 動作 |
+|---|---|
+| `manual`（既定） | 上のホットキー（3 回タップ、右 Ctrl＋右 Alt＋C / V）のときだけ送る |
+| `auto` | どちらかでコピーするたびに相手にも入れる（パスワードマネージャーからのコピーは送らない） |
+| `off` | 使わない（スクリプトによる取り出しは行う） |
+
+- 共有できるのはテキストだけ（UTF-8 で 1 MiB まで）
+- 手元の PC には wl-clipboard（Wayland）か xclip（X11）が必要
+- スクリプトは USB 構成が `cdc` のときだけ置く。手元の同期フォルダには持ってこない
 
 ### BLE（無線）で使う
 
@@ -98,54 +121,89 @@ COM 側を手元 PC につないだ状態で、一度だけペアリングする
 cd host && ../.venv/bin/python -m remkm.cli pair
 ```
 
-あとは COM 側を外せば、手元アプリは自動で BLE を使う（COM がつながっていれば COM を優先）。
-ESP32 の電源はリモート PC の USB から取れる。
+ESP32 が紫に点滅してペアリングを受け付け、パスキーは COM 経由で受け取って自動で入力する（画面での操作は不要）。
 
-- ペアリングは COM（有線）経由でしかできない。つながる手元 PC は 1 台だけ
+あとは COM 側を外せば、手元アプリは自動で BLE を使う（つなぐたびに COM を探し、あれば COM を優先）。
+ESP32 の電源はリモート PC の USB から取れる。BLE だけを使うなら `--port ble`（複数あるときは `--port ble:AA:BB:...`）。
+
+- ペアリングは COM（有線）経由でしかできない。つながる手元 PC は 1 台だけ（別の PC で `pair` すると前の PC は使えなくなる）
 - 遅延は往復約 30 ms、ファイル転送は約 60 KiB/s（COM より遅い）
-- **ESP32 をなくしたら** `python -m remkm.cli unpair` を実行する（以後その ESP32 とはつながらない）
+- 状態は `remkm.cli ble` で確かめられる
+- **ESP32 をなくしたら** `python -m remkm.cli unpair` を実行する。手元 PC のボンドを消すので、以後その ESP32 とはつながらない
+  （COM がつながっていれば ESP32 側のボンドも消す）
 
 ## 状態 LED
 
 | 色 | 意味 |
 |---|---|
+| 白 | 起動直後 |
 | 緑 / 青 | 手元を操作中 / リモートを操作中 |
-| 黄 | 手元アプリが動いていない |
-| 赤 | リモート PC と USB がつながっていない |
-| 点滅 | ストレージの読み書き中（切り替えない方がよい） |
+| 黄 | 手元アプリが動いていない（つながっていない） |
+| 赤 | リモート PC と USB がつながっていない（USB をまだ始めていないときも） |
+| 赤が一瞬 | 手元からのフレームが壊れていた |
+| 速い点滅 | ストレージの読み書き中（切り替えない方がよい） |
 | ゆっくり明滅 | リモート PC がスリープ中 |
 | 紫の点滅 | BLE のペアリング受付中 |
 
 LED の GPIO は既定 48（DevKitC-1 v1.1 は 38。`idf.py menuconfig` の remkm で変更）。
 
-## 主なオプション（`remkm.agent`）
+## USB 構成
+
+リモートからの見え方は 3 段階あり、手元アプリの `--usb-mode`（既定 `cdc`）か `remkm.cli msc` で選ぶ。
+
+| 構成 | リモートから見えるもの | PID | 使える機能 |
+|---|---|---|---|
+| `off` | キーボード・マウス | 4A10 | 入力の転送 |
+| `on` | ＋USB メモリ | 4A11 | ＋ファイルの受け渡し |
+| `cdc` | ＋仮想シリアル（COM ポート） | 4A12 | ＋クリップボード共有・自動の取り出し |
+
+- ESP32 は電源を入れても USB を始めない。手元アプリが最初に接続したときに、指定の構成で始める
+- 構成は ESP32 の電源を切るまで保ち、上げる方向（off → on → cdc）にだけ変わる。手元アプリを起動し直したときは、
+  ESP32 の今の構成に合わせ、指定の方が上のときだけ上げる（リモートからはいったん外れてつながり直す）
+- 下げるには `remkm.cli reset` してから手元アプリを起動し直す
+- 構成ごとに別の PID を使っている（Windows が VID/PID ごとに構成を覚えるため）
+
+## 手元アプリのオプション（`remkm.agent`）
 
 | オプション | 内容 |
 |---|---|
-| `--hotkey KEY` | 切り替えキー（既定 `rightctrl`。例: `scrolllock`） |
-| `--remote-layout jis\|us` | リモートのキー配列（既定 `jis`） |
-| `--remote-os native\|windows\|linux` | マイクミュート・画面切替キーの送り方 |
-| `--usb-mode off\|on\|cdc` | USB 構成（既定 `cdc`。ESP32 がすでに始めていればそれに合わせ、指定が上のときだけ上げる） |
-| `--clip manual\|auto\|off` | クリップボード共有（既定 `manual`） |
+| `--port PORT` | 接続先（省略時は COM、なければ BLE。`ble` / `ble:AA:BB:CC:DD:EE:FF` で BLE） |
+| `--hotkey KEY` | 切り替えキー（evdev 名。既定 `rightctrl`。例: `scrolllock`） |
+| `--hotkey-window SEC` | 連続タップとみなす間隔（既定 0.4） |
+| `--remote-os native\|windows\|linux` | マイクミュート・画面切替キーの送り方（既定 `native`: HID のまま。`windows`: Win+Alt+K / Win+P、`linux`: F20 / Super+P） |
+| `--remote-layout jis\|us` | 端末から文字列を送るときのリモートのキー配列（既定 `jis`） |
+| `--touchpad-speed N` | タッチパッドの速さ（既定 2.5） |
+| `--no-natural-scroll` | タッチパッドのスクロールを従来の向きにする |
+| `--no-button-scroll` | TrackPoint の中ボタンスクロールを使わない |
+| `--stick-scroll-units N` | TrackPoint のスクロール 1 段あたりの移動量（既定 12。小さいほど速い） |
+| `--only NAME` | この名前の入力デバイスだけ使う（複数指定可） |
+| `--usb-mode off\|on\|cdc` | USB 構成（既定 `cdc`。→ [USB 構成](#usb-構成)） |
 | `--sync-dir DIR` | 同期先（既定 `~/remkm-storage`。`$REMKM_DIR` でも可） |
-| `--no-sync` | ストレージを同期しない |
-| `--on-exit local\|remote\|keep` | 終了時にストレージをどちらに見せるか（既定 `local`） |
-| `--port PORT` | 接続先（省略時は COM、なければ BLE。`ble` で BLE を指定） |
-
-すべては `python -m remkm.agent --help`。
+| `--no-sync` | ストレージを切り替えに合わせない（手で `remkm.cli media`） |
+| `--on-exit local\|remote\|keep` | 終了時のストレージ（既定 `local`: 同期してリモートに見せない。`remote`: 同期して見せる。`keep`: 同期せずそのまま） |
+| `--clip manual\|auto\|off` | クリップボード共有（既定 `manual`） |
+| `--clip-push-key KEY` / `--clip-pull-key KEY` | 切り替えずにクリップボードを送る・持ってくるキー（evdev 名を `+` でつなぐ。既定 `rightctrl+rightalt+c` / `v`） |
+| `-v` | 詳しいログ |
 
 ## CLI（`remkm.cli`）
 
-手元アプリを使わない確認・操作用。手元アプリと同時には動かさない。
+手元アプリを使わない確認・操作用。手元アプリと同時には動かさない（COM ポートを取り合ってフレームが壊れる）。
+`--port` は手元アプリと同じ（サブコマンドの前に書く）。
 
 ```sh
-python -m remkm.cli ping                  # 疎通確認
-python -m remkm.cli type "hello"          # 文字列をキー入力
-python -m remkm.cli ls                    # ストレージの一覧（put / get / rm / pull も）
+python -m remkm.cli ping                  # 疎通確認（ファームの版・USB 構成・ストレージの状態など）
+python -m remkm.cli msc cdc               # USB を始める・構成を上げる（off / on / cdc）。type などはこの後でないと届かない
+python -m remkm.cli type "hello"          # 文字列をキー入力（--layout us|jis、既定 jis）
+python -m remkm.cli move 100 0            # マウスを相対移動（abs X Y で絶対位置、click [BUTTON] でクリック）
+python -m remkm.cli ls                    # ストレージの一覧
+python -m remkm.cli put FILE [NAME]       # ストレージへ書き込む（get NAME [OUT] / rm NAME / format も）
+python -m remkm.cli pull [DIR]            # ストレージの全ファイルを DIR へコピー（--keep-local で local のまま）
 python -m remkm.cli media remote          # ストレージをリモートに見せる（local で手元側）
-python -m remkm.cli msc cdc               # USB を始める・構成を上げる: off=KM のみ / on=+ストレージ / cdc=+仮想シリアル
-python -m remkm.cli ble                   # BLE の状態（pair / unpair でペアリング・解除）
-python -m remkm.cli reset                 # ESP32 をリセット
+python -m remkm.cli focus remote [SEC]    # LED の操作先表示を確かめる（local / remote / none）
+python -m remkm.cli cdc cat               # リモートの仮想シリアルから読む（cdc send [TEXT] で送る）
+python -m remkm.cli log                   # ESP32 のログを表示（Ctrl+C まで）
+python -m remkm.cli pair                  # BLE ペアリング（COM 経由で）。unpair で解除、ble で状態
+python -m remkm.cli reset                 # ESP32 をリセット（USB は止まり、次の接続で始め直す）
 ```
 
 ## 注意
@@ -159,16 +217,15 @@ python -m remkm.cli reset                 # ESP32 をリセット
     入れて ESP32 を除外する。入れないと、ESP32 が出したキーを keyd が出し直し、それを手元アプリがまた ESP32 に送って入力がループする。
     除外は普段の使い方に影響しないので、入れたままでよい
 - リモートが Linux なら、ストレージは `udisksctl power-off` でなく unmount / 取り出しで外す
-- ESP32 は電源を入れても USB を始めず、リモートからは何も見えない。手元アプリが接続したときに `--usb-mode`
-  （省略時 cdc）の構成で始める。構成は ESP32 の電源を切るまで保ち、上げる方向（off → on → cdc）にだけ変わる。
-  下げるには `remkm.cli reset` してから手元アプリを起動し直す
-- VID/PID（303A:4A10〜4A12）は試作用の仮値。303A は Espressif の VID で、PID は割り当てを受けていない。
-  USB 構成ごとに別の PID を使っている（Windows が VID/PID ごとに構成を覚えるため）
+- 電源投入・リセット直後の約 1 秒（ブートローダーの間）は、リモートに ESP32 内蔵の USB シリアル（303A:1001）が見える
+- VID/PID（303A:4A10〜4A12）は試作用の仮値。303A は Espressif の VID で、PID は割り当てを受けていない
 
 ## 開発者向け
 
-- `docs/protocol.md` — シリアルプロトコル
-- `docs/design-clipboard.md` — クリップボード共有の設計
+- `docs/protocol.md` — 手元 PC と ESP32 のシリアルプロトコル
+- `docs/script-protocol.md` — 手元アプリとリモートのスクリプト（clip.ps1）の CDC 上の行プロトコル
+- `docs/design-clipboard.md` — クリップボード共有・ストレージの扱いの設計
+- `docs/review-2026-12.md` — 構造上の課題（2026-12 のレビュー）
 - `docs/TODO.md` — 残作業
 - `CLAUDE.md` — ビルド・テストのコマンド、作業上の決まり、ハードウェアの落とし穴
 
