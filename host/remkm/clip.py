@@ -4,7 +4,8 @@
 
   HELLO <ver>       両方    接続直後に送る。ver が違えば警告
   MODE <mode>       手元 →  manual / auto（スクリプトが自分のクリップボードを監視するか）
-  CLIP [<base64>]   両方    クリップボードのテキスト（改行は LF）。空ならテキストなし
+  CLIP <sum> [<b64>] 両方   クリップボードのテキスト（改行は LF）。sum は UTF-8 の SHA-256 の先頭 16 桁（小文字の 16 進）。
+                            CDC が化けることがあるので（docs/TODO.md）、合わなければ捨てる。b64 が無ければテキストなし
   GET               手元 →  リモートのクリップボードを CLIP で送ってほしい（manual のホットキー）
   EJECT             手元 →  ストレージを取り出してほしい（手順 5）
   EJECT_FAIL <理由> → 手元  取り出せなかった
@@ -35,22 +36,32 @@ def encode(cmd: str, arg: str | None = None) -> bytes:
     return line.encode("ascii") + b"\n"
 
 
+def checksum(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()[:16]
+
+
 def encode_clip(text: str) -> bytes:
     """CLIP の行。改行は LF にそろえる。大きすぎれば ValueError。"""
     data = normalize(text).encode("utf-8")
     if len(data) > MAX_TEXT:
         raise ValueError(f"テキストが大きすぎます（{len(data)} バイト、上限 {MAX_TEXT}）")
-    return encode("CLIP", base64.b64encode(data).decode("ascii"))
+    b64 = base64.b64encode(data).decode("ascii")
+    return encode("CLIP", f"{checksum(data)} {b64}" if b64 else checksum(data))
 
 
 def decode_clip(arg: str) -> str:
-    """CLIP の引数 → テキスト。壊れていれば ValueError。"""
+    """CLIP の引数 → テキスト。壊れていれば（検査値が合わない・無い等）ValueError。"""
+    want, _, b64 = arg.partition(" ")
+    if len(want) != 16:
+        raise ValueError("検査値がありません")
     try:
-        data = base64.b64decode(arg, validate=True)
+        data = base64.b64decode(b64, validate=True)
     except binascii.Error as ex:
         raise ValueError(f"Base64 が壊れています: {ex}") from None
     if len(data) > MAX_TEXT:
         raise ValueError(f"テキストが大きすぎます（{len(data)} バイト）")
+    if checksum(data) != want.lower():
+        raise ValueError("検査値が合いません（途中で化けた）")
     return normalize(data.decode("utf-8", errors="replace"))
 
 

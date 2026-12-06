@@ -35,12 +35,20 @@ def test_encode_decode_roundtrip():
     assert line.endswith(b"\n") and line.startswith(b"CLIP ")
     line.decode("ascii")
     assert C.decode_clip(line[5:-1].decode()) == "日本語\nと改行\nと 空白\t"  # CRLF は LF にそろえる
-    assert C.encode_clip("") == b"CLIP \n"
-    assert C.decode_clip("") == ""
+    assert C.encode_clip("") == b"CLIP e3b0c44298fc1c14\n"  # 空のテキスト（SHA-256 の先頭 16 桁）
+    assert C.decode_clip("e3b0c44298fc1c14") == ""
+    # 検査値: 無い・合わない（Base64 として正しいまま化けた）
+    with pytest.raises(ValueError, match="検査値がありません"):
+        C.decode_clip(b64("abc"))
+    good = C.encode_clip("abcdefgh")[5:-1].decode()
+    s, _, b = good.partition(" ")
+    with pytest.raises(ValueError, match="合いません"):
+        C.decode_clip(f"{s} {b64('abcdefgX')}")
+    assert C.decode_clip(f"{s.upper()} {b}") == "abcdefgh"
     with pytest.raises(ValueError):
-        C.decode_clip("あ")
+        C.decode_clip("0123456789abcdef あ")
     with pytest.raises(ValueError):
-        C.decode_clip("abc")  # パディングが足りない
+        C.decode_clip("0123456789abcdef abc")  # パディングが足りない
     with pytest.raises(ValueError):
         C.encode_clip("a" * (C.MAX_TEXT + 1))
     assert len(C.encode_clip("a" * C.MAX_TEXT)) < C.MAX_LINE
@@ -93,22 +101,22 @@ def test_manual_push_always_sends():
 def test_manual_pull():
     s = opened("manual")
     # 頼んでいない CLIP は入れない
-    assert sets(s.feed(b"CLIP " + b64("unsolicited").encode() + b"\n", 0)) == []
+    assert sets(s.feed(C.encode_clip("unsolicited"), 0)) == []
     assert sends(s.pull(10)) == b"GET\n"
-    out = s.feed(b"CLIP " + b64("リモート\r\n2行目").encode() + b"\n", 11)
+    out = s.feed(C.encode_clip("リモート\r\n2行目"), 11)
     assert sets(out) == ["リモート\n2行目"] and notes(out, quiet=False)
     # 1 回の GET に 1 回だけ
-    assert sets(s.feed(b"CLIP " + b64("again").encode() + b"\n", 11.5)) == []
+    assert sets(s.feed(C.encode_clip("again"), 11.5)) == []
     # 空なら手元を変えずに知らせる
     s.pull(20)
-    out = s.feed(b"CLIP \n", 20.1)
+    out = s.feed(C.encode_clip(""), 20.1)
     assert sets(out) == [] and "テキストがありません" in notes(out)[0]
     # 遅れて来た CLIP は入れない。タイムアウトを知らせる
     s.pull(30)
     assert notes(s.tick(30 + C.GET_TIMEOUT - 0.1)) == []
     assert "応答がありません" in notes(s.tick(30 + C.GET_TIMEOUT + 0.1))[0]
     assert s.tick(40) == []
-    assert sets(s.feed(b"CLIP " + b64("late").encode() + b"\n", 34)) == []
+    assert sets(s.feed(C.encode_clip("late"), 34)) == []
     # 大きな CLIP が GET_TIMEOUT を超えて届き続けても、頼んだものとして入れる
     s.pull(40)
     line = C.encode_clip("big")
@@ -121,6 +129,11 @@ def test_manual_pull():
     # 壊れた CLIP
     s.pull(50)
     assert "壊れて" in notes(s.feed(b"CLIP !!!\n", 50.1))[0]
+    s.pull(60)
+    line = bytearray(C.encode_clip("x" * 300))
+    line[100] = ord("A") if line[100] != ord("A") else ord("B")  # Base64 として正しいまま化ける
+    out = s.feed(bytes(line), 60.1)
+    assert sets(out) == [] and "合いません" in notes(out)[0]
 
 
 def test_auto_loop_prevention():
@@ -154,7 +167,7 @@ def test_messages():
     assert "取り出せません" in notes(s.feed(b"EJECT_FAIL file is open\n", 0))[0]
     # 切断で GET・読みかけの行を捨てる
     s.pull(0)
-    s.feed(b"CLIP " + b64("x").encode(), 0)
+    s.feed(C.encode_clip("x")[:-1], 0)
     assert notes(s.close(), quiet=True)
     assert sends(s.push("x")) == b""
     s.open()
