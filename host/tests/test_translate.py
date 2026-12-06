@@ -217,3 +217,35 @@ def test_line_to_strokes():
     assert line_to_strokes("\r", "jis") == [(0, 0x28)]
     with pytest.raises(ValueError, match="'あ'"):
         line_to_strokes("aあ", "jis")
+
+
+def test_combo_detector():
+    import pytest
+    from evdev import ecodes as e
+    from remkm.translate import ComboDetector, parse_combo
+    assert parse_combo("rightctrl+rightalt+c") == (frozenset({e.KEY_RIGHTCTRL, e.KEY_RIGHTALT}), e.KEY_C)
+    for bad in ("c", "rightctrl+nosuchkey", "c+rightctrl", "rightctrl+leftshift"):
+        with pytest.raises(ValueError):
+            parse_combo(bad)
+    d = ComboDetector({"push": parse_combo("rightctrl+rightalt+c"), "pull": parse_combo("rightctrl+rightalt+v")})
+
+    def feed(code, value):
+        return d.feed(code, value), d.swallow(code, value)
+
+    assert feed(e.KEY_C, 1) == (None, False)  # 修飾なし
+    assert feed(e.KEY_C, 0) == (None, False)
+    feed(e.KEY_RIGHTCTRL, 1)
+    assert feed(e.KEY_C, 1) == (None, False)  # 修飾が足りない
+    feed(e.KEY_C, 0)
+    feed(e.KEY_RIGHTALT, 1)
+    assert feed(e.KEY_C, 1) == ("push", True)
+    assert feed(e.KEY_C, 2) == (None, True)  # リピートも送らない
+    feed(e.KEY_RIGHTALT, 0)  # 修飾を先に離しても、C の解放は送らない
+    assert feed(e.KEY_C, 0) == (None, True)
+    assert feed(e.KEY_C, 1) == (None, False)
+    feed(e.KEY_C, 0)
+    feed(e.KEY_RIGHTALT, 1)
+    assert feed(e.KEY_V, 1) == ("pull", True)
+    feed(e.KEY_V, 0)
+    feed(e.KEY_LEFTSHIFT, 1)  # 余計な修飾があれば組み合わせにしない
+    assert feed(e.KEY_C, 1) == (None, False)

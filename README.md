@@ -161,6 +161,24 @@ python -m remkm.cli cdc cat          # リモートから届いたものを表�
   （ESP32-S3 の USB は IN エンドポイントが EP0 を含めて 5 個までのため）。BIOS などがブートプロトコルにしたときは
   キーボードだけが使える
 
+### クリップボード共有（手元アプリ）
+
+USB 構成が `cdc` で、リモートでスクリプトが CDC を開いているとき、手元アプリがクリップボードのテキストを共有する。
+リモート（Windows）側のスクリプトは未実装（docs/design-clipboard.md の手順 4）。
+
+- `--clip manual`（既定）: ホットキーのときだけ
+  - **右 Ctrl＋右 Alt＋C**: 手元のクリップボードをリモートへ（`--clip-push-key`）
+  - **右 Ctrl＋右 Alt＋V**: リモートのクリップボードを手元へ（`--clip-pull-key`）
+  - キーは evdev の名前を `+` でつなぐ（例: `rightctrl+rightshift+c`）。リモート操作中は C / V をリモートへ送らない。
+    ローカル操作中は手元のアプリにも Ctrl+Alt+C / V が届く（入力を独占していないため）
+- `--clip auto`: どちらかでコピーするたびに相手にも入る。パスワードマネージャーの印（`x-kde-passwordManagerHint`）が
+  付いたコピーは送らない。同じ内容は送り返さない
+- `--clip off`: 使わない
+- 手元のクリップボードは wl-clipboard（Wayland）か xclip（X11）を使う。無ければ共有しない。
+  auto の変化の検出は `wl-paste --watch`（wlroots の data-control が要る）、使えなければ KDE の Klipper の
+  D-Bus シグナル、X11 は 0.5 秒ごとの読み出し。どれも使えなければ手元 → リモートはホットキーでだけ送る
+- テキストだけ（UTF-8 で 1 MiB まで）。改行は LF にそろえて送る
+
 ## テスト
 
 ```sh

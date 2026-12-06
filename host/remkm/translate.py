@@ -333,3 +333,63 @@ def line_to_strokes(line: str, layout: str) -> list[tuple[int, int]]:
     if bad:
         raise ValueError(" ".join(repr(c) for c in bad))
     return keymap.text_to_strokes(text, layout)
+
+
+MODIFIER_CODES = frozenset(keymap.EV_TO_MOD)
+
+
+class ComboDetector:
+    """修飾キー＋キーの組み合わせ（例: 右 Ctrl＋右 Alt＋C）を検出する。
+
+    combos: 名前 → (修飾キーの evdev コードの集合, キーの evdev コード)。指定した修飾キーだけが押されているときに
+    キーを押すと名前を返す。そのキーの押下・リピート・解放は swallow() が True になる（リモートへ送らない）。
+    """
+
+    def __init__(self, combos: dict[str, tuple[frozenset[int], int]]):
+        self.combos = combos
+        self.held: set[int] = set()  # 押下中の修飾キー
+        self.swallowed: set[int] = set()  # 組み合わせとして使ったキー（離すまで送らない）
+
+    def feed(self, code: int, value: int) -> str | None:
+        if code in MODIFIER_CODES:
+            if value == 1:
+                self.held.add(code)
+            elif value == 0:
+                self.held.discard(code)
+            return None
+        if value != 1:
+            return None
+        for name, (mods, key) in self.combos.items():
+            if code == key and self.held == mods:
+                self.swallowed.add(code)
+                return name
+        return None
+
+    def swallow(self, code: int, value: int) -> bool:
+        """feed() の後に呼ぶ。このイベントをリモートへ送らないなら True。"""
+        if code not in self.swallowed:
+            return False
+        if value == 0:
+            self.swallowed.discard(code)
+        return True
+
+    def clear(self) -> None:
+        self.held.clear()
+        self.swallowed.clear()
+
+
+def parse_combo(spec: str) -> tuple[frozenset[int], int]:
+    """"rightctrl+rightalt+c" → (修飾キーのコード集合, キーのコード)。最後が修飾キー以外、それより前が修飾キー。"""
+    names = [s.strip().lower() for s in spec.split("+") if s.strip()]
+    if len(names) < 2:
+        raise ValueError(f"修飾キーとキーを + でつないでください: {spec!r}")
+    codes = []
+    for n in names:
+        c = e.ecodes.get(f"KEY_{n.upper()}")
+        if c is None:
+            raise ValueError(f"キー名が分かりません: {n!r}（evdev の名前。例: rightctrl, leftalt, c）")
+        codes.append(c)
+    *mods, key = codes
+    if any(c not in MODIFIER_CODES for c in mods) or key in MODIFIER_CODES:
+        raise ValueError(f"修飾キー（ctrl / alt / shift / meta）＋キーの形にしてください: {spec!r}")
+    return frozenset(mods), key

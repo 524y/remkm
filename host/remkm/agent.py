@@ -17,6 +17,10 @@
 ESP32 は起動直後 media local（リモートからはドライブが見えない）。手元アプリの同期が済んでから見せる。
 終了時は最終同期してから --on-exit に従う: local（既定。リモートからは見えなくなる）/ remote（見せたまま）/
 keep（同期せず今の状態のまま）。SIGKILL・切断などで終了処理が動かなかった場合は、次回起動時の同期で手元に来る
+
+USB 構成が cdc（remkm.cli msc cdc）なら、リモートで動くスクリプトとクリップボードのテキストを共有する（--clip）:
+  manual（既定）: ホットキーのときだけ。右 Ctrl＋右 Alt＋C で手元 → リモート、右 Ctrl＋右 Alt＋V でリモート → 手元
+  auto: どちらかでコピーすると相手にも入る（パスワードマネージャーからのコピーは送らない） / off: 使わない
 """
 
 from __future__ import annotations
@@ -37,10 +41,13 @@ from evdev import ecodes as e
 
 from . import keymap
 from . import protocol as P
+from . import clip
+from . import clipboard
 from . import sync
+from .clipboard import ClipShare
 from .device import Device, DeviceError
-from .translate import (HotkeyDetector, KeyboardState, PointerTranslator, SharedButtons, TouchpadTranslator,
-                        line_to_strokes)
+from .translate import (ComboDetector, HotkeyDetector, KeyboardState, PointerTranslator, SharedButtons, TouchpadTranslator,
+                        line_to_strokes, parse_combo)
 
 ESP_VID = 0x303A
 KEEPALIVE_SEC = 0.3
@@ -186,6 +193,26 @@ class Agent:
         self.stdin_fd: int | None = sys.stdin.fileno() if sys.stdin and sys.stdin.isatty() else None
         self.stdin_dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self.stdin_buf = ""
+        self.clip: ClipShare | None = None
+        self.clip_keys: ComboDetector | None = None
+        if args.clip != "off":
+            self.clip_keys = ComboDetector({"push": parse_combo(args.clip_push_key),
+                                            "pull": parse_combo(args.clip_pull_key)})
+
+    def start_clip(self) -> None:
+        """クリップボード共有を始める（--clip が off でなく、手元のクリップボードが使えるとき）。"""
+        if self.args.clip == "off" or self.clip is not None:
+            return
+        board, why = clipboard.detect()
+        if board is None:
+            notify(f"クリップボード共有を使いません: {why}")
+            self.args.clip = "off"
+            self.clip_keys = None
+            return
+        log = (lambda m: print(m, flush=True)) if self.args.verbose else None
+        self.clip = ClipShare(self.args.clip, board, lambda: self.dev, notify, log)
+        print(f"clipboard: {self.args.clip}（{board.name}）手元 → リモート {self.args.clip_push_key}、"
+              f"リモート → 手元 {self.args.clip_pull_key}", flush=True)
 
     # --- device ---------------------------------------------------------
     def ensure_device(self) -> bool:
@@ -208,6 +235,11 @@ class Agent:
                 print(f"storage: キーボードの操作先に連動（手元: {self.args.sync_dir}）", flush=True)
             if self.storage:
                 self.storage.request(self.remote)
+            if self.clip:
+                if st.usb_mode == P.USB_KM_MSC_CDC:
+                    self.clip.connected(st.cdc_dtr)
+                else:
+                    print("clipboard: USB 構成が cdc ではないので共有できません（remkm.cli msc cdc）", flush=True)
             self.send_focus()
             return True
         except Exception as ex:  # noqa: BLE001
@@ -226,6 +258,8 @@ class Agent:
         except Exception:  # noqa: BLE001
             pass
         self.dev = None
+        if self.clip:
+            self.clip.disconnected()
         if self.remote:
             self.set_remote(False, reason="デバイス切断")
 
@@ -234,6 +268,8 @@ class Agent:
             print(f"remote usb: mounted={payload[0]} suspended={payload[1]}")
         elif ftype == P.EVENT_MEDIA and payload:
             notify("ストレージ: " + ("リモート PC に提示中" if payload[0] else "ローカル側（ESP32）で使用中"))
+        elif ftype in (P.EVENT_CDC, P.EVENT_CDC_STATE) and self.clip:
+            self.clip.on_device_event(ftype, payload)
 
     def send(self, fn, *a) -> None:
         if not self.dev:
@@ -351,6 +387,12 @@ class Agent:
         d, kind, tr = self.inputs[path]
         if kind == "keyboard" and ev.type == e.EV_KEY:
             toggled = self.hotkey.feed(ev.code, ev.value, ev.timestamp())
+            if self.clip_keys:
+                combo = self.clip_keys.feed(ev.code, ev.value)
+                if combo and self.clip:
+                    (self.clip.push if combo == "push" else self.clip.pull)()
+                if self.clip_keys.swallow(ev.code, ev.value) and self.remote:
+                    return  # 組み合わせに使ったキーはリモートへ送らない（修飾キーは送ったまま）
             if self.remote:
                 if self.kbd.apply(ev.code, ev.value):
                     self.kbd_send()
@@ -420,6 +462,7 @@ class Agent:
             self.send_focus()
 
     def run(self) -> int:
+        self.start_clip()
         self.ensure_device()
         self.rescan()
         if not any(kind == "keyboard" for _, kind, _ in self.inputs.values()):
@@ -462,6 +505,8 @@ class Agent:
 
     def shutdown(self) -> None:
         self.stop = True
+        if self.clip:
+            self.clip.stop()
         if self.remote:
             self.set_remote(False, reason="終了")  # 入力の独占を先に解く（同期を待つ間も手元で使えるように）
         self.ungrab_all()
@@ -502,6 +547,13 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--on-exit", choices=ON_EXIT_CHOICES, default="local",
                     help="終了時のストレージ: local=同期してリモートに見せない（既定）、remote=同期してリモートに見せる、"
                          "keep=同期せず今のまま")
+    ap.add_argument("--clip", choices=clip.MODES, default="manual",
+                    help="クリップボード共有（USB 構成 cdc とリモートのスクリプトが必要）: manual=ホットキーのときだけ（既定）、"
+                         "auto=コピーするたびに相手へ、off=使わない")
+    ap.add_argument("--clip-push-key", default="rightctrl+rightalt+c",
+                    help="手元のクリップボードをリモートへ送るキー（evdev 名を + でつなぐ）")
+    ap.add_argument("--clip-pull-key", default="rightctrl+rightalt+v",
+                    help="リモートのクリップボードを手元へ持ってくるキー")
     ap.add_argument("-v", "--verbose", action="store_true")
     return ap.parse_args(argv)
 

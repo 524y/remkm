@@ -577,6 +577,212 @@ def test_cdc(dev: Device) -> None:
         dev.on_event = None
 
 
+class MemBoard:
+    """手元のクリップボードの代わり（利用者のクリップボードは触らない）。set すると実物と同じく変化を通知する。"""
+    name = "memory"
+
+    def __init__(self, text=None):
+        self.text = text
+        self.on_change = None
+
+    def get(self):
+        return self.text
+
+    def types(self):
+        return ["text/plain"]
+
+    def set(self, text):
+        self.text = text
+        if self.on_change:
+            self.on_change()
+
+    def copy(self, text):  # 手元でコピーした
+        self.text = text
+        if self.on_change:
+            self.on_change()
+
+    def watch(self, on_change):
+        self.on_change = on_change
+
+        class W:
+            name = "memory"
+
+            def stop(self):
+                pass
+        return W()
+
+
+class FakeScript:
+    """リモートのスクリプト（clip.ps1）の代わり: CDC の tty で行を読み書きする。GET には今の text を CLIP で返す。"""
+
+    def __init__(self, path: str, text: str = "", auto: bool = False):
+        import serial
+        from remkm import clip as C
+        self.C = C
+        self.tty = serial.Serial(path, timeout=0.05)  # 開くと DTR=1
+        self.text = text
+        self.auto = auto
+        self.msgs: list[tuple[str, str]] = []
+        self.reader = C.LineReader()
+        self.stop = False
+        self.th = threading.Thread(target=self._loop, daemon=True)
+        self.th.start()
+
+    def _loop(self):
+        while not self.stop:
+            try:
+                data = self.tty.read(4096)
+            except Exception:  # noqa: BLE001
+                return
+            for cmd, arg in self.reader.feed(data):
+                self.msgs.append((cmd, arg))
+                if cmd == "HELLO":
+                    self.send(b"HELLO 1\n")
+                elif cmd == "GET":
+                    self.send(self.C.encode_clip(self.text))
+                elif cmd == "CLIP":
+                    self.text = self.C.decode_clip(arg)
+
+    def send(self, data: bytes) -> None:
+        self.tty.write(data)
+
+    def got(self, cmd: str) -> list[str]:
+        return [a for c, a in self.msgs if c == cmd]
+
+    def close(self):
+        self.stop = True
+        self.th.join(1)
+        self.tty.close()
+
+
+def test_agent_clip(dev: Device) -> None:
+    """クリップボード共有（手元アプリの ClipShare ⇔ CDC ⇔ 偽スクリプト）。"""
+    print("[agent clipboard]")
+    st = dev.ping()
+    ports = glob.glob(CDC_ID_GLOB)
+    if st.usb_mode != P.USB_KM_MSC_CDC or len(ports) != 1:
+        check("usb mode cdc", False, "USB 構成が cdc ではない（remkm.cli msc cdc）")
+        return
+    from evdev import InputEvent
+    from remkm import agent as A
+    from remkm import clip as C
+    from remkm.clipboard import ClipShare
+    notes: list[str] = []
+    A.notify = lambda msg: (notes.append(msg), print(f"  note  {msg}"))
+
+    def wait_for(cond, timeout=3.0):
+        end = time.time() + timeout
+        while time.time() < end:
+            if cond():
+                return True
+            time.sleep(0.01)
+        return cond()
+
+    def start(mode, board):
+        ag = A.Agent(A.parse_args(["--clip", mode]))
+        ag.dev = dev
+        ag.clip = ClipShare(mode, board, lambda: ag.dev, A.notify)
+        dev.on_event = ag.on_device_event
+        ag.clip.connected(dev.ping().cdc_dtr)
+        ag.clip.wait_idle()
+        return ag
+
+    def key(ag, code, value):
+        ag.handle("kbd", InputEvent(0, 0, e.EV_KEY, code, value))
+
+    # --- manual ---
+    board = MemBoard("手元のテキスト\n2 行目")
+    ag = start("manual", board)
+    ag.inputs["kbd"] = (None, "keyboard", None)
+    script = None
+    try:
+        notes.clear()
+        ag.clip.push()
+        ag.clip.wait_idle()
+        check("manual: not connected → 通知", any("接続していません" in n for n in notes), str(notes))
+        script = FakeScript(ports[0], text="リモートのテキスト\n日本語")
+        check("manual: HELLO / MODE", wait_for(lambda: script.got("MODE") == ["manual"])
+              and script.got("HELLO") == ["1"], str(script.msgs))
+        # ホットキー（右 Ctrl＋右 Alt＋C）で手元 → リモート
+        for code, v in ((e.KEY_RIGHTCTRL, 1), (e.KEY_RIGHTALT, 1), (e.KEY_C, 1), (e.KEY_C, 0),
+                        (e.KEY_RIGHTALT, 0), (e.KEY_RIGHTCTRL, 0)):
+            key(ag, code, v)
+        check("manual: push (hotkey)", wait_for(lambda: script.text == "手元のテキスト\n2 行目"), repr(script.text))
+        # 右 Ctrl＋右 Alt＋V でリモート → 手元（偽スクリプトの内容は push で上書きされているので設定し直す）
+        script.text = "リモートのテキスト\n日本語"
+        for code, v in ((e.KEY_RIGHTCTRL, 1), (e.KEY_RIGHTALT, 1), (e.KEY_V, 1), (e.KEY_V, 0),
+                        (e.KEY_RIGHTALT, 0), (e.KEY_RIGHTCTRL, 0)):
+            key(ag, code, v)
+        check("manual: pull (hotkey)", wait_for(lambda: board.text == "リモートのテキスト\n日本語"), repr(board.text))
+        # 頼んでいない CLIP は入れない
+        script.send(C.encode_clip("unsolicited"))
+        time.sleep(0.5)
+        check("manual: unsolicited CLIP ignored", board.text == "リモートのテキスト\n日本語")
+        # PING → PONG
+        script.send(b"PING\n")
+        check("PING → PONG", wait_for(lambda: script.got("PONG") == [""]), str(script.msgs[-3:]))
+        # 大きめのテキスト（両方向）
+        big = ("あいうえお abc\n" * 20000)[:200_000]
+        board.text = big
+        t0 = time.monotonic()
+        ag.clip.push()
+        ok = wait_for(lambda: script.text == big, 90)
+        dt = time.monotonic() - t0
+        check(f"push {len(big.encode()) // 1024} KiB", ok)
+        print(f"  info  push {len(C.encode_clip(big)) / 1024 / dt:.0f} KiB/s（Base64 込み）")
+        script.text = big[::-1]
+        t0 = time.monotonic()
+        ag.clip.pull()
+        ok = wait_for(lambda: board.text == big[::-1], 90)
+        dt = time.monotonic() - t0
+        check(f"pull {len(big.encode()) // 1024} KiB", ok)
+        print(f"  info  pull {len(C.encode_clip(big)) / 1024 / dt:.0f} KiB/s（Base64 込み）")
+        # 上限を超えるものは送らない
+        notes.clear()
+        n0 = len(script.got("CLIP"))
+        board.text = "a" * (C.MAX_TEXT + 1)
+        ag.clip.push()
+        ag.clip.wait_idle()
+        check("push too large → 送らず通知", any("大きすぎ" in n for n in notes) and len(script.got("CLIP")) == n0)
+        # スクリプトが閉じると、送らずに通知
+        script.close()
+        script = None
+        check("close: session disconnected", wait_for(lambda: not ag.clip.session.connected))
+        notes.clear()
+        board.text = "after close"
+        ag.clip.push()
+        ag.clip.wait_idle()
+        check("close: push → 通知", any("接続していません" in n for n in notes), str(notes))
+    finally:
+        if script:
+            script.close()
+        ag.clip.stop()
+        dev.on_event = None
+
+    # --- auto ---
+    board = MemBoard("before")
+    ag = start("auto", board)
+    script = None
+    try:
+        script = FakeScript(ports[0], auto=True)
+        check("auto: MODE auto", wait_for(lambda: script.got("MODE") == ["auto"]), str(script.msgs))
+        board.copy("手元でコピー")
+        check("auto: local → remote", wait_for(lambda: script.text == "手元でコピー"), repr(script.text))
+        n0 = len(script.got("CLIP"))
+        script.send(C.encode_clip("リモートでコピー\r\nCRLF"))
+        check("auto: remote → local", wait_for(lambda: board.text == "リモートでコピー\nCRLF"), repr(board.text))
+        time.sleep(0.5)
+        ag.clip.wait_idle()
+        check("auto: 送り返さない", len(script.got("CLIP")) == n0, str(script.got("CLIP")[n0:])[:80])
+        board.copy("手元でコピー")  # 前に送った内容でも、間に別の内容を受け取っていれば送る
+        check("auto: local → remote again", wait_for(lambda: len(script.got("CLIP")) == n0 + 1))
+    finally:
+        if script:
+            script.close()
+        ag.clip.stop()
+        dev.on_event = None
+
+
 def test_link(dev: Device) -> None:
     """経路の応答時間と、BLE 使用時の UART 優先。"""
     print(f"[link: {dev.link}]")
@@ -646,6 +852,7 @@ def main() -> int:
             test_pull_sync(dev)
             test_agent_storage(dev)
             test_cdc(dev)
+            test_agent_clip(dev)
             if st0.msc_enabled:
                 dev.media(bool(st0.media_owner))  # 試験前の media に戻す
             dev.release_all()

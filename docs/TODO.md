@@ -26,13 +26,17 @@
 ## 検討
 
 - [x] 手元アプリ終了時の media の扱い → 同期して local（`--on-exit local|remote|keep`、fw 0.9.0）
+- [ ] BLE: 同じ ESP32 を複数の手元 PC で使う。今はボンド 1 台なので、PC を替えるたびに COM 経由で `pair` し直す必要がある。
+  実際にそれが手間になるようなら方式を検討する（例: ボンドを複数台にして `pair` で追加、`unpair` で個別に失効）。
+  BLE のセキュリティ方針（ボンド 1 台）を変えることになるので、決める前にユーザーに確認する（2026-12-06 備忘）
 
 ## クリップボード共有（設計: docs/design-clipboard.md）
 
 - [x] 手順 1: 起動時はストレージをリモートに見せない（media local で起動）・手元アプリ終了時に同期して local（`--on-exit`）
 - [x] 手順 2: CDC-ACM の追加（PID 4A12）と中継フレーム（proto v6、fw 0.10.0）。手元 Linux の ttyACM で E2E
   - [ ] 4A12（HID を 1 インターフェースにまとめた構成）のブートプロトコルで、BIOS/UEFI でキーボードが使えるか
-- [ ] 手順 3: 手元アプリのクリップボード共有（`--clip off|manual|auto`、wl-clipboard / xclip）
+- [x] 手順 3: 手元アプリのクリップボード共有（`--clip off|manual|auto`、wl-clipboard / xclip）。偽スクリプトで E2E
+  - [ ] 実際のキーボードでホットキー（右 Ctrl＋右 Alt＋C / V）を操作して確認。X11（xclip）での確認
 - [ ] 手順 4: Windows 側のスクリプト（remkm.cmd / clip.ps1）とストレージへの配置。Windows 実機で確認
 - [ ] 手順 5: ローカルへ戻る前にリモートで取り出し（EJECT → EVENT_MEDIA を待って同期）
 - [ ] 検討: B 方式（ファイルも CDC で同期し、ストレージはスクリプト置き場だけにする）、画像のクリップボード

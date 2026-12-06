@@ -15,6 +15,8 @@ ESP32-S3 を USB HID（キーボード/マウス/メディアキー）+ MSC に�
   - `cdc_relay.c` CDC-ACM（リモートの仮想シリアル）とホストの間のバイト列の中継（USB 構成 cdc のとき）
 - `host/remkm/` — Python（pyserial, evdev, bleak）
   - `agent.py` 手元アプリ（入力の横取り・転送・ホットキー）/ `translate.py` evdev→HID 変換（I/O なしの純粋ロジック）
+  - `clip.py` クリップボード共有の CDC 上のメッセージと状態（I/O なし）/ `clipboard.py` 手元のクリップボード（wl-clipboard / xclip）と
+    `ClipShare`（CDC とのやり取りを別スレッドで）
   - `device.py` デバイス通信（UART / BLE を選ぶ）/ `ble.py` BLE 経路（bleak）とペアリング（BlueZ D-Bus）
   - `protocol.py` フレーミング / `keymap.py` キー対応表 / `cli.py` 確認用 CLI
 - `host/tests/` — `test_*.py` は pytest 単体テスト、`e2e.py` は実機テスト
@@ -55,7 +57,8 @@ cd host && ../.venv/bin/python -m remkm.cli ping
 - E2E は ESP32 の入力デバイスを EVIOCGRAB で独占して読むので、デスクトップには入力されない。
   独占できないデバイスにはキーを送らない（ユーザーの画面に入力されてしまうため）
 - evdev を後からまとめて読むとカーネルのバッファがあふれて取りこぼす。送信と並行して別スレッドで読む（e2e.py の `Collector`）
-- 変換ロジックは `translate.py` に置き、`test_translate.py` で単体テストする
+- 変換ロジックは `translate.py` に置き、`test_translate.py` で単体テストする。クリップボードのメッセージ・状態は `clip.py`（`test_clip.py`）
+- E2E は利用者のクリップボードを触らない（`e2e.py` の `MemBoard`）。リモートのスクリプトは `FakeScript` が CDC の ttyACM 側で代わりをする
 - BLE に関わる変更は E2E を UART と BLE の両方で回す
 - BLE のセキュリティ方針（変えるときはユーザーに確認）: ペアリングは UART 経由のみ・パスキーは UART で渡す・
   ボンド 1 台・暗号化は BLE 任せ（フラッシュ暗号化はしない）。盗難時は手元 PC 側の unpair で失効させる
@@ -96,3 +99,5 @@ cd host && ../.venv/bin/python -m remkm.cli ping
 - ペアリングは bleak の `pair()` を使わない（別の D-Bus 接続から呼ぶので、デスクトップのエージェントがダイアログを出す）。
   `ble.pair` は自前のエージェントを登録した同じ接続から `Device1.Pair` を呼ぶ
 - BLE は接続間隔 15 ms で、往復約 30 ms・転送約 60 KiB/s が上限（ウィンドウを 8 にしても同じ）
+- この PC の KDE Plasma 6.6 + wl-clipboard 2.2.1 では `wl-paste --watch` が使えない（「wlroots data-control が要る」で終わる）。
+  単発の `wl-paste` / `wl-copy` は使える。変化の検出は Klipper の D-Bus シグナル `clipboardHistoryUpdated`（1 回の変化で 2 回来る）
