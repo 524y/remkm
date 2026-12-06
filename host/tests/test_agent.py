@@ -66,24 +66,29 @@ class FakeDevice:
         self.closed = True
 
 
-def make_follower(tmp_path, dev, clip=None):
-    return A.StorageFollower(str(tmp_path), lambda: dev, lambda: clip)
+def make_follower(tmp_path, dev, link=None):
+    return A.StorageFollower(str(tmp_path), lambda: dev, link)
 
 
-class FakeClip:
-    """ClipShare の代わり（リモートのスクリプト）。
+class FakeLink:
+    """ScriptLink の代わり（リモートのスクリプト）。
 
     reply: ok=取り出す（EVENT_MEDIA）/ fail=EJECT_FAIL / absent=EJECT_NONE（ドライブが見えない）/ none=応答なし
+    connected: スクリプトが接続していて eject の機能を知らせてきた
     """
 
     def __init__(self, dev, reply="ok", connected=True):
         self.dev = dev
         self.reply = reply
-        self.session = SimpleNamespace(connected=connected)
+        self.connected = connected
         self.follower = None
         self.ejects = 0
 
-    def eject(self):
+    def has(self, feature):
+        return self.connected and feature == A.EJECT_FEATURE
+
+    def request(self, cmd, args="", timeout=10.0):
+        assert cmd == "EJECT"
         self.ejects += 1
         f = self.follower
         if self.reply == "ok":
@@ -99,10 +104,10 @@ class FakeClip:
 
 
 def follower(tmp_path, dev, reply="ok", connected=True):
-    clip = FakeClip(dev, reply, connected)
-    f = make_follower(tmp_path, dev, clip)
-    clip.follower = f
-    return f, clip
+    link = FakeLink(dev, reply, connected)
+    f = make_follower(tmp_path, dev, link)
+    link.follower = f
+    return f, link
 
 
 @pytest.fixture(autouse=True)
@@ -226,22 +231,22 @@ def test_shutdown_applies_on_exit(tmp_path, on_exit, owner):
 def test_eject_before_local(tmp_path):
     """リモートに見せている状態でローカルへ戻る: スクリプトに取り出してもらってから同期する。"""
     dev = FakeDevice({"r.txt": b"r"}, owner=1)
-    f, clip = follower(tmp_path, dev, "ok")
+    f, link = follower(tmp_path, dev, "ok")
     f.finish("local")
-    assert clip.ejects == 1 and dev.media_calls == [False] and dev.owner == 0
+    assert link.ejects == 1 and dev.media_calls == [False] and dev.owner == 0
     assert local_files(tmp_path) == {"r.txt": b"r"}
 
 
 def test_eject_not_needed(tmp_path):
     """すでに local・スクリプト未接続なら取り出しを頼まない。"""
     dev = FakeDevice({}, owner=0)
-    f, clip = follower(tmp_path, dev)
+    f, link = follower(tmp_path, dev)
     f.finish("local")
-    assert clip.ejects == 0
+    assert link.ejects == 0
     dev = FakeDevice({}, owner=1)
-    f, clip = follower(tmp_path, dev, connected=False)
+    f, link = follower(tmp_path, dev, connected=False)
     f.finish("local")
-    assert clip.ejects == 0 and dev.owner == 0
+    assert link.ejects == 0 and dev.owner == 0
 
 
 def test_eject_fail_keeps_remote(tmp_path, monkeypatch):
@@ -249,14 +254,14 @@ def test_eject_fail_keeps_remote(tmp_path, monkeypatch):
     msgs = []
     monkeypatch.setattr(A, "notify", msgs.append)
     dev = FakeDevice({"r.txt": b"r"}, owner=1)
-    f, clip = follower(tmp_path, dev, "fail")
+    f, link = follower(tmp_path, dev, "fail")
     f._apply(False)
     assert dev.media_calls == [] and dev.owner == 1 and f.held
     assert any("file is open" in m for m in msgs)
     assert local_files(tmp_path) == {}
     f._apply(True)  # リモートへ戻る: media を切り替えない
     assert dev.media_calls == [] and not f.held
-    clip.reply = "ok"  # ファイルを閉じてから切り替え直す
+    link.reply = "ok"  # ファイルを閉じてから切り替え直す
     f._apply(False)
     assert dev.owner == 0 and local_files(tmp_path) == {"r.txt": b"r"}
     f.stop()
@@ -268,9 +273,9 @@ def test_eject_timeout_forces(tmp_path, monkeypatch):
     monkeypatch.setattr(A, "notify", msgs.append)
     monkeypatch.setattr(A, "EJECT_TIMEOUT", 0.2)
     dev = FakeDevice({"r.txt": b"r"}, owner=1)
-    f, clip = follower(tmp_path, dev, "none")
+    f, link = follower(tmp_path, dev, "none")
     f.finish("local")
-    assert clip.ejects == 1 and dev.owner == 0 and any("応答しない" in m for m in msgs)
+    assert link.ejects == 1 and dev.owner == 0 and any("応答しない" in m for m in msgs)
     assert local_files(tmp_path) == {"r.txt": b"r"}
 
 
@@ -278,13 +283,13 @@ def test_eject_aborted_by_switch_back(tmp_path, monkeypatch):
     """取り出しを待つ間にリモートへの切替が来たら、待つのをやめて次の切替に任せる。"""
     monkeypatch.setattr(A, "EJECT_TIMEOUT", 5)
     dev = FakeDevice({}, owner=1)
-    f, clip = follower(tmp_path, dev, "none")
+    f, link = follower(tmp_path, dev, "none")
     threading.Timer(0.1, lambda: f.request(True)).start()
     f.request(False)
     deadline = time.monotonic() + 3
-    while time.monotonic() < deadline and not (clip.ejects and dev.media_calls[-1:] == [True]):
+    while time.monotonic() < deadline and not (link.ejects and dev.media_calls[-1:] == [True]):
         time.sleep(0.02)
-    assert clip.ejects == 1 and dev.media_calls == [False, True] and dev.owner == 1
+    assert link.ejects == 1 and dev.media_calls == [False, True] and dev.owner == 1
     f.stop()
 
 
@@ -294,7 +299,7 @@ def test_eject_none_switches_without_waiting(tmp_path, monkeypatch):
     monkeypatch.setattr(A, "notify", msgs.append)
     monkeypatch.setattr(A, "EJECT_TIMEOUT", 5)
     dev = FakeDevice({"r.txt": b"r"}, owner=1)
-    f, clip = follower(tmp_path, dev, "absent")
+    f, link = follower(tmp_path, dev, "absent")
     t = time.monotonic()
     f._apply(False)
     assert time.monotonic() - t < 2
@@ -318,3 +323,35 @@ def test_scripts_placed_only_with_cdc(tmp_path):
     assert not any(n in dev.files for n in winscript.NAMES)
     assert local_files(tmp_path) == {}
     f.stop()
+
+
+def test_agent_eject_via_script_link(tmp_path, monkeypatch):
+    """--clip off でも、ScriptLink を通してリモートのスクリプトに取り出しを頼み、EJECT_FAIL を受け取る。"""
+    from remkm import script as Sc
+    msgs = []
+    monkeypatch.setattr(A, "notify", msgs.append)
+    dev = FakeDevice({"r.txt": b"r"}, owner=1)
+    dev.written = bytearray()
+    dev.cdc_write = lambda data: dev.written.extend(data)
+    ag = A.Agent(A.parse_args(["--sync-dir", str(tmp_path), "--clip", "off"]))
+    ag.conn.attach(dev)
+    ag.storage = ag.new_storage()
+    try:
+        ag.on_device_event(A.P.EVENT_CDC_STATE, b"\x01")
+        ag.on_device_event(A.P.EVENT_CDC, b"HELLO 2 eject\n")
+        ag.link.wait_idle()
+        assert bytes(dev.written) == b"HELLO 2 eject\n" and ag.link.has("eject")
+        dev.written.clear()
+
+        def reply():  # EJECT が書かれたら EJECT_FAIL を返す
+            deadline = time.monotonic() + 3
+            while b"EJECT\n" not in dev.written and time.monotonic() < deadline:
+                time.sleep(0.01)
+            ag.on_device_event(A.P.EVENT_CDC, Sc.encode("EJECT_FAIL", "file is open"))
+        threading.Thread(target=reply, daemon=True).start()
+        ag.storage._apply(False)
+        assert ag.storage.last_eject == "fail" and ag.storage.held and dev.owner == 1
+        assert any("file is open" in m for m in msgs)
+    finally:
+        ag.storage.stop()
+        ag.link.stop()

@@ -17,7 +17,8 @@
 ESP32 は起動直後 media local（リモートからはドライブが見えない）。手元アプリの同期が済んでから見せる。
 終了時は最終同期してから --on-exit に従う: local（既定。リモートからは見えなくなる）/ remote（見せたまま）/
 keep（同期せず今の状態のまま）。SIGKILL・切断などで終了処理が動かなかった場合は、次回起動時の同期で手元に来る
-リモートのスクリプトが接続していれば、ローカルへ戻る（終了時の local も）前にリモートで取り出してもらう（EJECT）。
+リモートのスクリプト（USB 構成 cdc のとき、scriptlink）が接続していれば、ローカルへ戻る（終了時の local も）前に
+リモートで取り出してもらう（EJECT。--clip off でも行う）。
 Windows のキャッシュに残った書き込みを確定させてから ESP32 側で使うため。取り出せなかった（ファイルを開いている等）ときは
 ストレージをリモートに見せたまま同期しない。応答がなければ今までどおり強制的に local にする
 
@@ -52,6 +53,8 @@ from . import winscript
 from .clipboard import ClipShare
 from .connection import Connection
 from .device import Device, DeviceError, Status
+from .script import Message
+from .scriptlink import ScriptLink
 from .translate import (ComboDetector, HotkeyDetector, KeyboardState, PointerTranslator, SharedButtons, TouchpadTranslator,
                         line_to_strokes, parse_combo)
 
@@ -62,6 +65,7 @@ RESCAN_SEC = 2.0
 TYPE_GAP_SEC = 0.008  # 端末からの文字入力: 押下・解放の間隔
 ON_EXIT_CHOICES = ("local", "remote", "keep")  # 終了時のストレージ（--on-exit）
 EJECT_TIMEOUT = 10.0  # リモートのスクリプトに取り出しを頼んでから、ESP32 が local になるのを待つ時間
+EJECT_FEATURE = "eject"  # HELLO で知らせる機能名（EJECT / EJECT_FAIL / EJECT_NONE）
 
 
 def classify(dev: evdev.InputDevice) -> str | None:
@@ -97,11 +101,11 @@ class StorageFollower:
     取り出せなければ（EJECT_FAIL）リモートに見せたままにし（held）、次にリモートへ移るときも触らない。
     """
 
-    def __init__(self, directory: str, get_dev, get_clip=lambda: None, verbose: bool = False):
-        """get_dev: 今の Device（なければ None）を返す関数。get_clip: 今の ClipShare（なければ None）を返す関数。"""
+    def __init__(self, directory: str, get_dev, link=None, verbose: bool = False):
+        """get_dev: 今の Device（なければ None）を返す関数。link: リモートのスクリプトとの ScriptLink（取り出しを頼む）。"""
         self.directory = directory
         self.get_dev = get_dev
-        self.get_clip = get_clip
+        self.link = link
         self.verbose = verbose
         self.target: bool | None = None  # True=remote
         self.cv = threading.Condition()
@@ -128,7 +132,7 @@ class StorageFollower:
             self.cv.notify_all()
 
     def on_eject_fail(self, reason: str, none: bool = False) -> None:
-        """リモートのスクリプトが EJECT_FAIL（none: EJECT_NONE）を返した（ClipShare のスレッドから）。"""
+        """リモートのスクリプトが EJECT_FAIL（none: EJECT_NONE）を返した（ScriptLink のスレッドから）。"""
         with self.cv:
             if self.ejecting:
                 self.eject_fail = reason
@@ -189,8 +193,8 @@ class StorageFollower:
     def _eject(self, dev) -> str:
         """リモートで取り出してもらう。ok / fail（EJECT_FAIL）/ none（EJECT_NONE: ドライブが見えていない）/
         timeout / skip（頼めない・不要）/ abort（逆向きの切替が来た）"""
-        clip = self.get_clip()
-        if clip is None or not clip.session.connected or dev.ping().media_owner != 1:
+        link = self.link
+        if link is None or not link.has(EJECT_FEATURE) or dev.ping().media_owner != 1:
             return "skip"
         with self.cv:
             self.media_owner = 1
@@ -198,7 +202,7 @@ class StorageFollower:
             self.eject_none = False
             self.ejecting = True
         try:
-            if not clip.eject():
+            if not link.request("EJECT"):
                 return "skip"
             end = time.monotonic() + EJECT_TIMEOUT
             with self.cv:
@@ -287,6 +291,9 @@ class Agent:
         self.stdin_fd: int | None = sys.stdin.fileno() if sys.stdin and sys.stdin.isatty() else None
         self.stdin_dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self.stdin_buf = ""
+        # リモートのスクリプトとの CDC 上のやり取り。取り出し（EJECT）とクリップボードはこの上の機能
+        self.link = ScriptLink(lambda: self.conn.dev, notify, self.log)
+        self.link.register(EJECT_FEATURE, ("EJECT_FAIL", "EJECT_NONE"), on_message=self.on_eject_reply)
         self.clip: ClipShare | None = None
         self.switched = False  # 直前のダブルタップで切り替えられた（3 回目のタップでクリップボードを持っていく）
         self.clip_keys: ComboDetector | None = None
@@ -304,10 +311,14 @@ class Agent:
             self.args.clip = "off"
             self.clip_keys = None
             return
-        log = (lambda m: print(m, flush=True)) if self.args.verbose else None
-        self.clip = ClipShare(self.args.clip, board, lambda: self.conn.dev, notify, log, on_eject_fail=self.on_eject_fail)
+        self.clip = ClipShare(self.args.clip, board, self.link, notify, self.log)
         print(f"clipboard: {self.args.clip}（{board.name}）{self.args.hotkey} を 3 回タップで切替＋クリップボードを持っていく。"
               f"切り替えずに 手元 → リモート {self.args.clip_push_key}、リモート → 手元 {self.args.clip_pull_key}", flush=True)
+
+    @property
+    def log(self):
+        """詳細表示（-v）のときだけ出す関数。そうでなければ None。"""
+        return (lambda m: print(m, flush=True)) if self.args.verbose else None
 
     # --- device（Connection のスレッドから呼ばれる） -----------------------
     @property
@@ -315,7 +326,7 @@ class Agent:
         return self.conn.dev
 
     def new_storage(self) -> StorageFollower:
-        return StorageFollower(self.args.sync_dir, lambda: self.conn.dev, lambda: self.clip, self.args.verbose)
+        return StorageFollower(self.args.sync_dir, lambda: self.conn.dev, self.link, self.args.verbose)
 
     def open_device(self, on_event, on_disconnect) -> Device:
         return Device(self.args.port, on_log=lambda s: print(f"[dev] {s}") if self.args.verbose else None,
@@ -336,23 +347,28 @@ class Agent:
             print(f"storage: キーボードの操作先に連動（手元: {self.args.sync_dir}）", flush=True)
         if self.storage:
             self.storage.request(self.remote)
-        if self.clip:
-            if st.usb_mode == P.USB_KM_MSC_CDC:
-                self.clip.connected(st.cdc_dtr)
-            else:
+        if st.usb_mode == P.USB_KM_MSC_CDC:
+            self.link.connected(st.cdc_dtr)
+        else:
+            self.link.disconnected()
+            if self.clip:
                 print("clipboard: USB 構成が cdc ではないので共有できません（remkm.cli msc cdc）", flush=True)
         self.send_focus()
 
     def on_disconnected(self, why: str) -> None:
         print(f"device lost: {why}", flush=True)
-        if self.clip:
-            self.clip.disconnected()
+        self.link.disconnected()
         self.dev_lost = True
 
     def on_connect_error(self, why: str) -> None:
         if why != self.last_error:  # 同じ理由は繰り返さない（再試行のたびに出さない）
             print(f"device not available: {why}", flush=True)
         self.last_error = why
+
+    def on_eject_reply(self, m: Message) -> None:
+        """EJECT_FAIL / EJECT_NONE（ScriptLink のスレッドから）。"""
+        none = m.cmd == "EJECT_NONE"
+        self.on_eject_fail(m.args or ("ドライブなし" if none else "理由不明"), none)
 
     def on_eject_fail(self, reason: str, none: bool = False) -> None:
         if self.storage:
@@ -367,8 +383,8 @@ class Agent:
             if self.storage:
                 self.storage.on_media(payload[0])
             notify("ストレージ: " + ("リモート PC に提示中" if payload[0] else "ローカル側（ESP32）で使用中"))
-        elif ftype in (P.EVENT_CDC, P.EVENT_CDC_STATE) and self.clip:
-            self.clip.on_device_event(ftype, payload)
+        elif ftype in (P.EVENT_CDC, P.EVENT_CDC_STATE):
+            self.link.on_device_event(ftype, payload)
 
     def send(self, fn) -> None:
         """fn(dev) で今の Device に送る。失敗したら Connection に知らせる（閉じてつなぎ直すのはあちら）。"""
@@ -626,8 +642,9 @@ class Agent:
                 self.storage.finish(self.args.on_exit)
             except KeyboardInterrupt:
                 print("終了時の同期を中断しました（次回起動時の同期で手元にそろいます）", flush=True)
-        if self.clip:  # 終了時の同期（リモートでの取り出し）の後で止める
+        if self.clip:
             self.clip.stop()
+        self.link.stop()  # 終了時の同期（リモートでの取り出し）の後で止める
         dev = self.conn.dev
         if dev:
             try:

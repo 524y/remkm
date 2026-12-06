@@ -1,10 +1,10 @@
-"""クリップボード共有の I/O: 手元のクリップボード（外部コマンド）と、CDC でのリモートとのやり取り（ClipShare）。
+"""クリップボード共有の I/O: 手元のクリップボード（外部コマンド）と、リモートのスクリプトとのやり取り（ClipShare）。
 
 手元のクリップボード:
   Wayland: wl-paste / wl-copy（wl-clipboard）。変化の検出は wl-paste --watch（wlroots の data-control が要る）、
            無ければ KDE の Klipper の D-Bus シグナル（gdbus monitor）
   X11:     xclip（変化の検出は 0.5 秒ごとの読み出し）
-メッセージと状態は clip.py（I/O なし）。
+メッセージと状態は clip.py（I/O なし）。CDC 上の通信は scriptlink.ScriptLink に任せる。
 """
 
 from __future__ import annotations
@@ -17,8 +17,6 @@ import threading
 import time
 
 from . import clip as C
-from . import protocol as P
-from .device import DeviceError
 
 CMD_TIMEOUT = 3.0
 POLL_SEC = 0.5
@@ -146,26 +144,25 @@ def detect():
 
 
 class ClipShare:
-    """リモートのスクリプトとクリップボードをやり取りする（別スレッド。入力の処理を止めない）。
+    """リモートのスクリプトとクリップボードをやり取りする（別スレッド。入力の処理・CDC の通信を止めない）。
 
-    get_dev: 今の Device（無ければ None）を返す関数。notify: 利用者への通知。
-    on_eject_fail: リモートが EJECT_FAIL / EJECT_NONE を返したとき (理由, none) を渡して呼ぶ（None なら通知だけ）。
-    Device の受信スレッドからは on_device_event、接続のスレッド（Connection）からは connected / disconnected、
-    入力のスレッドからは push / pull、
-    ストレージの同期スレッドからは eject を呼ぶ。
+    link: ScriptLink（この機能を登録する）。notify: 利用者への通知。log: 詳細表示（-v）。None なら quiet な通知は出さない。
+    入力のスレッドからは push / pull を呼ぶ。ScriptLink からの受信・接続・送信の完了は、このクラスのスレッドで処理する
+    （手元のクリップボードの読み書きは外部コマンドで時間がかかるので、ScriptLink のスレッドでは行わない）。
     """
 
-    def __init__(self, mode: str, board, get_dev, notify, log=None, on_eject_fail=None):
+    def __init__(self, mode: str, board, link, notify, log=None):
         self.session = C.ClipSession(mode)
         self.board = board
-        self.get_dev = get_dev
+        self.link = link
         self.notify = notify
-        self.log = log  # 詳細表示（-v）。None なら quiet な通知は出さない
-        self.on_eject_fail = on_eject_fail
+        self.log = log
         self.q: queue.Queue = queue.Queue()
         self.stopping = False
         self.watcher = None
-        self.thread = threading.Thread(target=self._loop, daemon=True)
+        link.register(C.FEATURE, C.COMMANDS, on_message=lambda m: self.q.put(("msg", m)),
+                      on_open=lambda: self.q.put(("state", True)), on_close=lambda: self.q.put(("state", False)))
+        self.thread = threading.Thread(target=self._loop, name="remkm-clip", daemon=True)
         self.thread.start()
         if mode == "auto":
             self.watcher = board.watch(lambda: self.q.put(("changed",)))
@@ -176,41 +173,19 @@ class ClipShare:
                 log(f"clip: 手元の変化の検出に {self.watcher.name} を使います")
 
     # --- 他のスレッドから -----------------------------------------------------
-    def on_device_event(self, ftype: int, payload: bytes) -> None:
-        if ftype == P.EVENT_CDC:
-            self.q.put(("data", payload))
-        elif ftype == P.EVENT_CDC_STATE and payload:
-            self.q.put(("state", bool(payload[0])))
-
-    def connected(self, dtr: bool) -> None:
-        """ESP32 に（再）接続した。dtr: PING の cdc_dtr。"""
-        self.q.put(("state", dtr))
-
-    def disconnected(self) -> None:
-        self.q.put(("state", False))
-
     def push(self) -> None:
         self.q.put(("push",))
 
     def pull(self) -> None:
         self.q.put(("pull",))
 
-    def eject(self, timeout: float = 10.0) -> bool:
-        """リモートのスクリプトにストレージの取り出しを頼む（送り終わるまで待つ）。送れたら True。
-
-        スクリプトが接続していない・送れなかったときは False（呼び出し側は取り出しを待たない）。
-        """
-        if self.stopping or not self.session.connected:
-            return False
-        box = {"done": threading.Event(), "sent": False}
-        self.q.put(("eject", box))
-        return box["done"].wait(timeout) and box["sent"]
-
     def wait_idle(self, timeout: float = 10.0) -> bool:
-        """キューが空になるまで待つ（テスト用）。"""
+        """このクラスと ScriptLink の両方の処理が終わるまで待つ（テスト用）。"""
         end = time.monotonic() + timeout
+        quiet = 0
         while time.monotonic() < end:
-            if self.q.unfinished_tasks == 0:
+            quiet = quiet + 1 if self.q.unfinished_tasks == 0 and self.link.idle() else 0
+            if quiet >= 3:  # 送信の完了が ScriptLink からこちらへ戻ってくるのを待つ
                 return True
             time.sleep(0.01)
         return False
@@ -228,31 +203,28 @@ class ClipShare:
             try:
                 item = self.q.get(timeout=0.2)
             except queue.Empty:
-                self._do(self.session.tick(time.monotonic()))
+                self._do(self.session.tick(time.monotonic(), self.link.receiving))
                 continue
             try:
-                if item[0] == "eject":
-                    actions = self.session.eject()
-                    item[1]["sent"] = bool(actions) and self._do(actions)
-                else:
-                    self._do(self._handle(item))
+                self._do(self._handle(item))
             except Exception as ex:  # noqa: BLE001
                 self.notify(f"クリップボード: エラー: {ex}")
             finally:
-                if item[0] == "eject":
-                    item[1]["done"].set()
                 self.q.task_done()
 
     def _handle(self, item) -> list:
         s = self.session
         now = time.monotonic()
         kind = item[0]
-        if kind == "data":
-            return s.feed(item[1], now)
+        if kind == "msg":
+            return s.message(item[1], now)
         if kind == "state":
-            if item[1]:
-                return s.open()
-            return s.close()
+            return s.open() if item[1] else s.close()
+        if kind == "sent":
+            _, a, ok, why = item
+            if ok:
+                return [a.done] if a.done else []
+            return [C.Notify(f"クリップボード: {why}")]
         if kind == "push":
             return s.push(self.board.get() if s.connected else None)
         if kind == "pull":
@@ -262,40 +234,20 @@ class ClipShare:
                 return []
             types = self.board.types()
             return s.local_changed(self.board.get(), types)
-        return s.tick(now)
+        return s.tick(now, self.link.receiving)
 
-    def _do(self, actions: list) -> bool:
-        """actions を実行する。送れずに途中でやめたら False。"""
+    def _do(self, actions: list) -> None:
         for a in actions:
             if isinstance(a, C.Send):
-                dev = self.get_dev()
-                try:
-                    if dev is None:
-                        raise DeviceError("ESP32 に接続していません", P.ST_NOT_OPEN)
-                    dev.cdc_write(a.data)
-                except DeviceError as ex:
-                    if ex.status == P.ST_NOT_OPEN:  # 続き（「送りました」の通知など）は捨てる
-                        self.session.close()
-                        self.notify("クリップボード: リモートのスクリプトが接続していません")
-                    else:
-                        self.notify(f"クリップボード: 送れませんでした: {ex}")
-                    return False
-                except OSError as ex:
-                    self.notify(f"クリップボード: 送れませんでした: {ex}")
-                    return False
+                # 書き終えたか（送れなかったか）は ScriptLink のスレッドから届くので、このスレッドへ回して通知する
+                self.link.send(a.cmd, a.args, a.body, on_done=lambda ok, why, a=a: self.q.put(("sent", a, ok, why)))
             elif isinstance(a, C.SetLocal):
                 try:
                     self.board.set(a.text)
                 except OSError as ex:
                     self.notify(f"クリップボード: 手元に設定できませんでした: {ex}")
-            elif isinstance(a, C.EjectFailed):
-                if self.on_eject_fail:
-                    self.on_eject_fail(a.reason, a.none)
-                elif not a.none:
-                    self.notify(f"リモートでストレージを取り出せませんでした: {a.reason}")
             elif isinstance(a, C.Notify):
                 if not a.quiet:
                     self.notify(a.msg)
                 elif self.log:
                     self.log(a.msg)
-        return True

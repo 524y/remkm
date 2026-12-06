@@ -3,6 +3,7 @@
 ESP32-S3 を USB HID（キーボード/マウス/メディアキー）+ MSC にして、ローカル Linux からリモート PC を操作するプロジェクト。
 全体像と使い方は README.md、シリアルプロトコルは docs/protocol.md、残作業は docs/TODO.md、
 設計中の機能（クリップボード共有・ストレージの扱いの見直し）は docs/design-clipboard.md、
+リモートのスクリプト（clip.ps1）との CDC 上の形式は docs/script-protocol.md、
 構造上の課題（2026-12-06 のレビュー）は docs/review-2026-12.md。
 
 ユーザーとのやり取り・コメント・ドキュメントは日本語。
@@ -16,8 +17,10 @@ ESP32-S3 を USB HID（キーボード/マウス/メディアキー）+ MSC に�
   - `cdc_relay.c` CDC-ACM（リモートの仮想シリアル）とホストの間のバイト列の中継（USB 構成 cdc のとき）
 - `host/remkm/` — Python（pyserial, evdev, bleak）
   - `agent.py` 手元アプリ（入力の横取り・転送・ホットキー）/ `translate.py` evdev→HID 変換（I/O なしの純粋ロジック）
-  - `clip.py` クリップボード共有の CDC 上のメッセージと状態（I/O なし）/ `clipboard.py` 手元のクリップボード（wl-clipboard / xclip）と
-    `ClipShare`（CDC とのやり取りを別スレッドで）
+  - `script.py` リモートのスクリプトとの CDC 上の行プロトコル（I/O なし、docs/script-protocol.md）/
+    `scriptlink.py` `ScriptLink`（CDC の通信の層。別スレッド。HELLO・PING・本体の分割。機能はこの上に登録する）
+  - `clip.py` クリップボード共有の状態（I/O なし）/ `clipboard.py` 手元のクリップボード（wl-clipboard / xclip）と
+    `ClipShare`（ScriptLink の上のクリップボードの機能。別スレッド）
   - `connection.py` 手元アプリの接続・再接続（別スレッド。Device を開閉するのはここだけ）
   - `device.py` デバイス通信（UART / BLE を選ぶ）/ `ble.py` BLE 経路（bleak）とペアリング（BlueZ D-Bus）
   - `protocol.py` フレーミング / `keymap.py` キー対応表 / `cli.py` 確認用 CLI
@@ -53,13 +56,16 @@ cd host && ../.venv/bin/python -m remkm.cli ping
 
 - コミットは main に直接してよい（一人プロジェクト）。手順ごとに E2E が通ってからコミットする
 - **プロトコルを変えるときは 3 か所を同時に更新**: `docs/protocol.md`、`firmware/main/proto.h`、`host/remkm/protocol.py`（+ `device.py`）
+- **スクリプトとの行プロトコルを変えるときも 3 か所を同時に更新**: `docs/script-protocol.md`、`host/remkm/script.py`（+ 機能側）、
+  `host/remkm/windows/clip.ps1`。clip.ps1 は Win11 VM で確かめる
 - **書き込み前に手元アプリ（agent / cli）を終了**。COM ポートが競合すると esptool が失敗し、ESP32 が書き込みモードで止まる。
   ユーザーが起動したプロセスは勝手に止めず、終了を頼む
 - ファームウェアを変えたら `FW_VERSION`（main.c）を上げ、書き込み後に E2E を回す
 - E2E は ESP32 の入力デバイスを EVIOCGRAB で独占して読むので、デスクトップには入力されない。
   独占できないデバイスにはキーを送らない（ユーザーの画面に入力されてしまうため）
 - evdev を後からまとめて読むとカーネルのバッファがあふれて取りこぼす。送信と並行して別スレッドで読む（e2e.py の `Collector`）
-- 変換ロジックは `translate.py` に置き、`test_translate.py` で単体テストする。クリップボードのメッセージ・状態は `clip.py`（`test_clip.py`）
+- 変換ロジックは `translate.py` に置き、`test_translate.py` で単体テストする。クリップボードの状態は `clip.py`（`test_clip.py`）、
+  スクリプトとの行プロトコルは `script.py`（`test_script.py`）
 - E2E は利用者のクリップボードを触らない（`e2e.py` の `MemBoard`）。リモートのスクリプトは `FakeScript` が CDC の ttyACM 側で代わりをする
   （`EJECT` には udisks の `Drive.Eject` でこの PC から本当に取り出す。`udisksctl power-off` は使わない）
 - BLE に関わる変更は E2E を UART と BLE の両方で回す

@@ -1,8 +1,11 @@
 ﻿# remkm: 手元 PC とのクリップボード共有（リモートの Windows 側）
 #
 # remkm.cmd から起動する（.ps1 を直接開くとメモ帳になるため）。右クリックの「PowerShell で実行」でもよい。
-# ESP32 の CDC（COM ポート）を開いて、手元アプリと 1 行 1 メッセージでやり取りする（docs/design-clipboard.md）。
-#   HELLO <ver> / MODE <manual|auto> / CLIP <sum> [<base64>] / GET / EJECT / EJECT_FAIL <理由> / EJECT_NONE <理由> / PING / PONG
+# ESP32 の CDC（COM ポート）を開いて、手元アプリと 1 行 1 メッセージでやり取りする（docs/script-protocol.md）。
+#   通信: HELLO <ver> <機能…> / PING / PONG / PART <id> <base64> / END <id> <sum> <名前> [<引数>]（本体付きのメッセージ）
+#   クリップボード: CLIP_MODE <manual|auto> / CLIP（本体）/ CLIP_GET
+#   取り出し: EJECT / EJECT_FAIL <理由> / EJECT_NONE <理由>
+# 本体付きのメッセージは PART に分けて 1 行ずつ送り、その合間に受信を処理する（大きな CLIP の途中でも EJECT に応える）。
 # 送る行は ASCII だけ（手元アプリは ASCII でない行を捨てる）。このファイルは BOM 付き UTF-8（Windows PowerShell 5.1 が
 # BOM なしを CP932 として読むため）。手元アプリが同期のときにストレージへ置く（host/remkm/winscript.py）。
 # ウィンドウを閉じれば止まる。
@@ -10,9 +13,13 @@
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $env:TEMP  # ストレージを作業ディレクトリにしない（開いたままだと取り出せない）
 
-$ProtoVer = 1
-$MaxText = 1MB                                   # UTF-8 で 1 MiB まで
-$MaxLine = 4 * [math]::Floor(($MaxText + 2) / 3) + 64
+$ProtoVer = 2
+$Features = 'clip eject'                         # HELLO で知らせる機能
+$MaxText = 1MB                                   # クリップボードのテキストは UTF-8 で 1 MiB まで
+$Chunk = 6KB                                     # PART 1 行の本体（Base64 にする前）
+$MaxLine = 64KB                                  # これより長い行は捨てる
+$MaxBody = 4MB                                   # 1 つの本体の上限
+$MaxPending = 4                                  # 組み立て途中の本体の数の上限
 $PollMs = 500                                    # auto: 自分のクリップボードを見る間隔
 $PortPattern = 'USB\VID_303A&PID_4A12&MI_*'      # USB 構成 cdc（KM + ストレージ + CDC）
 $Marker = '.remkm-id'                            # 手元アプリがストレージに置く印（ドライブを見分ける）
@@ -126,7 +133,7 @@ function Find-Drive {
     return $null
 }
 
-# --- 送受信 -------------------------------------------------------------------
+# --- 送受信（docs/script-protocol.md の通信の層） -------------------------------------
 function Send-Line([string]$line) {
     $b = [System.Text.Encoding]::ASCII.GetBytes($line + "`n")
     for ($off = 0; $off -lt $b.Length; $off += 4096) {
@@ -134,6 +141,67 @@ function Send-Line([string]$line) {
     }
 }
 
+function Send-Body([string]$cmd, [string]$arg, [byte[]]$body) {
+    # 本体付きのメッセージ。行を送信待ちに入れ、メインのループで 1 行ずつ送る（その合間に受信を処理する）
+    $id = $script:nextId
+    $script:nextId++
+    for ($off = 0; $off -lt $body.Length; $off += $Chunk) {
+        $n = [math]::Min($Chunk, $body.Length - $off)
+        $script:outQ.Enqueue("PART $id " + [Convert]::ToBase64String($body, $off, $n))
+    }
+    $end = "END $id $(Get-Sum $body) $cmd"
+    if ($arg) { $end += " $arg" }
+    $script:outQ.Enqueue($end)
+}
+
+function Add-Part([string]$rest) {
+    $f = $rest.Split(' ', 2)
+    $id = $f[0]
+    if (-not $id) { return }
+    if (-not $script:parts.Contains($id)) {
+        while ($script:parts.Count -ge $MaxPending) { $script:parts.RemoveAt(0) }
+        $script:parts[$id] = New-Object System.IO.MemoryStream
+    }
+    $ms = $script:parts[$id]
+    if ($null -eq $ms) { return }  # すでに壊れている（END で知らせる）
+    try {
+        $bytes = [Convert]::FromBase64String($f[1])
+    } catch {
+        $script:parts[$id] = $null
+        return
+    }
+    if ($ms.Length + $bytes.Length -gt $MaxBody) { $script:parts[$id] = $null; return }
+    $ms.Write($bytes, 0, $bytes.Length)
+}
+
+function Complete-Body([string]$rest) {
+    $f = $rest.Split(' ', 4)
+    if ($f.Length -lt 3) { return }
+    $id = $f[0]
+    $want = $f[1].ToLower()
+    $cmd = $f[2]
+    $arg = ''
+    if ($f.Length -gt 3) { $arg = $f[3] }
+    $had = $script:parts.Contains($id)
+    $ms = $null
+    if ($had) {
+        $ms = $script:parts[$id]
+        $script:parts.Remove($id)
+        if ($null -eq $ms) { Invoke-Message $cmd $arg $null 'broken'; return }
+    }
+    # 配列を if の値にすると object[] に展開されるので、代入で受ける
+    if ($ms) { $body = $ms.ToArray() } else { $body = New-Object byte[] 0 }
+    if ((Get-Sum $body) -ne $want) { Invoke-Message $cmd $arg $null 'checksum mismatch'; return }
+    Invoke-Message $cmd $arg $body $null
+}
+
+function Reset-Session {
+    $script:outQ.Clear()
+    $script:parts.Clear()
+    $script:mode = 'manual'
+}
+
+# --- クリップボードの送受信 -----------------------------------------------------------
 function Send-Clip([string]$text) {
     $data = $utf8.GetBytes($text)
     if ($data.Length -gt $MaxText) {
@@ -141,26 +209,15 @@ function Send-Clip([string]$text) {
         return
     }
     $sum = Get-Sum $data
-    if ($data.Length) { Send-Line ("CLIP $sum " + [Convert]::ToBase64String($data)) } else { Send-Line "CLIP $sum" }
+    Send-Body 'CLIP' '' $data
     $script:last = $sum
     $script:seen = $sum
-    Write-Status "手元へ送りました（$($text.Length) 文字）"
+    Write-Status "手元へ送ります（$($text.Length) 文字）"
 }
 
-function Receive-Clip([string]$arg) {
-    $parts = $arg.Split(' ', 2)
-    $want = $parts[0]
-    try {
-        $data = if ($parts.Length -gt 1) { [Convert]::FromBase64String($parts[1]) } else { [byte[]]@() }
-    } catch {
-        Write-Status '受け取った内容が壊れています（Base64）'
-        return
-    }
-    if ($want.Length -ne 16 -or (Get-Sum $data) -ne $want.ToLower()) {
-        Write-Status '受け取った内容が壊れています（検査値が合わない）'
-        return
-    }
+function Receive-Clip([byte[]]$data) {
     if ($data.Length -eq 0) { return }
+    if ($data.Length -gt $MaxText) { Write-Status '受け取った内容が大きすぎます'; return }
     $text = $utf8.GetString($data).Replace("`r`n", "`n")
     try {
         Set-Text $text
@@ -168,7 +225,7 @@ function Receive-Clip([string]$arg) {
         Write-Status "クリップボードに設定できませんでした: $_"
         return
     }
-    $script:last = $want.ToLower()
+    $script:last = Get-Sum $data
     $script:seen = $script:last
     Write-Status "手元から受け取りました（$($text.Length) 文字）"
 }
@@ -189,18 +246,16 @@ function Invoke-Eject {
     }
 }
 
-function Invoke-Line([string]$line) {
-    $cmd, $arg = $line.Split(' ', 2)
-    if ($null -eq $arg) { $arg = '' }
-    switch ($cmd) {
+function Invoke-Message([string]$cmd, [string]$arg, [byte[]]$body, [string]$err) {
+    switch -CaseSensitive ($cmd) {
         'HELLO' {
-            $script:mode = 'manual'
-            Send-Line "HELLO $ProtoVer"
+            Reset-Session
+            Send-Line "HELLO $ProtoVer $Features"
             if ($arg.Split(' ')[0] -ne "$ProtoVer") {
                 Write-Status "手元アプリの版が違います（$arg、こちら $ProtoVer）"
             }
         }
-        'MODE' {
+        'CLIP_MODE' {
             $script:mode = $arg
             if ($arg -eq 'auto') {  # 接続した時点のクリップボードは送らない（変化だけ）
                 $t = Get-Text
@@ -208,14 +263,27 @@ function Invoke-Line([string]$line) {
             }
             Write-Status "手元アプリと接続しました（$arg）"
         }
-        'CLIP' { Receive-Clip $arg }
-        'GET' {
+        'CLIP' {
+            if ($err) { Write-Status "受け取った内容が壊れています（$err）" } else { Receive-Clip $body }
+        }
+        'CLIP_GET' {
             $t = Get-Text
             if ($null -eq $t) { $t = '' }
             Send-Clip $t
         }
         'EJECT' { Invoke-Eject }
         'PING' { Send-Line 'PONG' }
+    }
+}
+
+function Invoke-Line([string]$line) {
+    $f = $line.Split(' ', 2)
+    $rest = ''
+    if ($f.Length -gt 1) { $rest = $f[1] }
+    switch -CaseSensitive ($f[0]) {
+        'PART' { Add-Part $rest }
+        'END' { Complete-Body $rest }
+        default { Invoke-Message $f[0] $rest $null $null }
     }
 }
 
@@ -292,6 +360,9 @@ while ($true) {
     $script:port.WriteTimeout = 5000
     $script:lineBuf = New-Object System.IO.MemoryStream
     $script:skipping = $false
+    $script:outQ = New-Object 'System.Collections.Generic.Queue[string]'
+    $script:parts = New-Object System.Collections.Specialized.OrderedDictionary
+    $script:nextId = 1
     $script:mode = 'manual'
     $script:last = $null
     $script:seen = $null
@@ -303,7 +374,12 @@ while ($true) {
         $nextPoll = [DateTime]::UtcNow
         $nextCheck = [DateTime]::UtcNow.AddSeconds(2)
         while ($true) {
-            if (-not (Read-Port)) { Start-Sleep -Milliseconds 20 }
+            $busy = Read-Port
+            if ($script:outQ.Count -gt 0) {  # 本体付きのメッセージは 1 行ずつ（合間に受信を処理する）
+                Send-Line $script:outQ.Dequeue()
+                $busy = $true
+            }
+            if (-not $busy) { Start-Sleep -Milliseconds 20 }
             $now = [DateTime]::UtcNow
             if ($script:mode -eq 'auto' -and $now -ge $nextPoll) {
                 Watch-Clipboard
