@@ -58,6 +58,14 @@ def find_inputs() -> dict[str, evdev.InputDevice]:
             out["consumer"] = d
         elif e.KEY_MICMUTE in keys:
             out["system"] = d
+    # USB 構成 cdc（HID が 1 インターフェース）では、Linux は Consumer / System Control をキーボードと同じデバイスにまとめる
+    kbd = out.get("keyboard")
+    if kbd is not None:
+        keys = set(kbd.capabilities().get(e.EV_KEY, []))
+        if "consumer" not in out and e.KEY_VOLUMEUP in keys:
+            out["consumer"] = kbd
+        if "system" not in out and e.KEY_MICMUTE in keys:
+            out["system"] = kbd
     return out
 
 
@@ -94,7 +102,7 @@ class Collector:
 def test_keyboard(dev: Device, kbd: evdev.InputDevice | None) -> None:
     print("[keyboard]")
     if kbd is None:
-        check("keyboard grab", False, "キーボードを独占できない（keyd の [ids] で 303a:4a10/4a11 を除外してください）")
+        check("keyboard grab", False, "キーボードを独占できない（keyd の [ids] で 303a:4a10/4a11/4a12 を除外してください）")
         return
     drain(kbd, 0.1)
     text = "Hello, remkm! The quick brown fox jumps over the lazy dog. 1234567890"
@@ -454,6 +462,121 @@ def test_agent_storage(dev: Device) -> None:
             dev.media(True)
 
 
+CDC_ID_GLOB = "/dev/serial/by-id/usb-remkm_*-if02"  # USB 構成 cdc の CDC（制御インターフェース 2）
+
+
+def test_cdc(dev: Device) -> None:
+    """CDC の中継（リモート側の仮想シリアル＝この PC の ttyACM）と DTR の通知。"""
+    print("[cdc]")
+    import serial
+    st = dev.ping()
+    if st.usb_mode != P.USB_KM_MSC_CDC:
+        check("usb mode cdc", False, f"USB 構成が cdc ではない（{P.USB_MODE_NAMES.get(st.usb_mode)}。remkm.cli msc cdc）")
+        return
+    ports = glob.glob(CDC_ID_GLOB)
+    check("cdc tty present", len(ports) == 1, str(ports))
+    if len(ports) != 1:
+        return
+    events: list[tuple[int, bytes]] = []
+    dev.on_event = lambda t, p: events.append((t, p)) if t in (P.EVENT_CDC, P.EVENT_CDC_STATE) else None
+
+    def wait_for(cond, timeout=2.0):
+        end = time.time() + timeout
+        while time.time() < end:
+            if cond():
+                return True
+            time.sleep(0.01)
+        return cond()
+
+    def states():
+        return [p[0] for t, p in events if t == P.EVENT_CDC_STATE]
+
+    def received():
+        return b"".join(p for t, p in events if t == P.EVENT_CDC)
+
+    try:
+        check("closed: ping dtr=0", not st.cdc_dtr)
+        try:
+            dev.cdc_write(b"nobody")
+            check("closed: CDC_WRITE は NOT_OPEN", False)
+        except DeviceError as ex:
+            check("closed: CDC_WRITE は NOT_OPEN", ex.status == P.ST_NOT_OPEN, str(ex))
+
+        tty = serial.Serial(ports[0], timeout=0.05)  # 開くと DTR=1
+        try:
+            check("open: EVENT_CDC_STATE 1", wait_for(lambda: states()[-1:] == [1]), str(states()))
+            check("open: ping dtr=1", dev.ping().cdc_dtr)
+            tty.reset_input_buffer()
+
+            # 手元 → リモート（0x00 を含む任意のバイト列）。リモートが読まないと止まる（tty のバッファが埋まる）ので並行して読む
+            for n in (1, 1024, 50_000):
+                data = os.urandom(n)
+                got = bytearray()
+
+                def read_n():
+                    end = time.time() + 10
+                    while len(got) < n and time.time() < end:
+                        got.extend(tty.read(n - len(got)))
+
+                th = threading.Thread(target=read_n)
+                th.start()
+                t0 = time.monotonic()
+                dev.cdc_write(data)
+                th.join()
+                dt = time.monotonic() - t0
+                check(f"local -> remote {n} B", bytes(got) == data, f"{len(got)}/{n}")
+                if n >= 50_000:
+                    print(f"  info  local -> remote {n / 1024 / dt:.0f} KiB/s")
+
+            # リモート → 手元
+            for n in (1, 1024, 50_000):
+                events.clear()
+                data = os.urandom(n)
+                t0 = time.monotonic()
+                tty.write(data)
+                ok = wait_for(lambda: len(received()) >= n, 10)
+                dt = time.monotonic() - t0
+                check(f"remote -> local {n} B", ok and received() == data, f"{len(received())}/{n}")
+                if n >= 50_000:
+                    print(f"  info  remote -> local {n / 1024 / dt:.0f} KiB/s")
+
+            # 双方向を同時に（行単位のやり取りの代わり）
+            events.clear()
+            up, down = os.urandom(20_000), os.urandom(20_000)
+            got = bytearray()
+
+            def reader():
+                end = time.time() + 10
+                while len(got) < len(down) and time.time() < end:
+                    got.extend(tty.read(len(down) - len(got)))
+
+            th = threading.Thread(target=reader)
+            th.start()
+            tty.write(up)
+            dev.cdc_write(down)
+            th.join()
+            ok = wait_for(lambda: len(received()) >= len(up), 10)
+            check("both directions at once", ok and received() == up and bytes(got) == down,
+                  f"up {len(received())}/{len(up)} down {len(got)}/{len(down)}")
+        finally:
+            events.clear()
+            tty.close()  # 閉じると DTR=0
+        check("close: EVENT_CDC_STATE 0", wait_for(lambda: states()[-1:] == [0]), str(states()))
+        check("close: ping dtr=0", not dev.ping().cdc_dtr)
+        try:
+            dev.cdc_write(b"stale")
+            check("close: CDC_WRITE は NOT_OPEN", False)
+        except DeviceError as ex:
+            check("close: CDC_WRITE は NOT_OPEN", ex.status == P.ST_NOT_OPEN, str(ex))
+        # 開き直すと、閉じている間のものは届かない
+        with serial.Serial(ports[0], timeout=0.3) as tty:
+            wait_for(lambda: dev.ping().cdc_dtr)
+            dev.cdc_write(b"fresh")
+            check("reopen: fresh data only", tty.read(100) == b"fresh")
+    finally:
+        dev.on_event = None
+
+
 def test_link(dev: Device) -> None:
     """経路の応答時間と、BLE 使用時の UART 優先。"""
     print(f"[link: {dev.link}]")
@@ -499,6 +622,9 @@ def main() -> int:
     print("inputs:", {k: v.path for k, v in inputs.items()})
     grabbed = {}
     for role, d in inputs.items():
+        if any(g is d for g in grabbed.values()):  # 同じデバイスが複数の役割を持つ（USB 構成 cdc）
+            grabbed[role] = d
+            continue
         try:
             d.grab()
             grabbed[role] = d
@@ -519,11 +645,12 @@ def main() -> int:
             test_storage(dev)
             test_pull_sync(dev)
             test_agent_storage(dev)
+            test_cdc(dev)
             if st0.msc_enabled:
                 dev.media(bool(st0.media_owner))  # 試験前の media に戻す
             dev.release_all()
     finally:
-        for d in grabbed.values():
+        for d in {id(d): d for d in grabbed.values()}.values():
             try:
                 d.ungrab()
             except OSError:

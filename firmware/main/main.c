@@ -6,6 +6,7 @@
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "ble_link.h"
+#include "cdc_relay.h"
 #include "frame.h"
 #include "link.h"
 #include "proto.h"
@@ -18,26 +19,27 @@ static const char *TAG = "remkm";
 
 #define LINK_BAUD 4000000
 #define DISK_BYTES (4 * 1024 * 1024)
-#define FW_VERSION "0.9.1"
+#define FW_VERSION "0.10.0"
 
-static bool s_msc_enabled;
+static usb_mode_t s_usb_mode;
 
-static bool nvs_get_msc(void)
+/* USB 構成（MSC_ENABLE の値）。キー名は v5 までの「ストレージ有効」と同じ */
+static usb_mode_t nvs_get_usb_mode(void)
 {
     nvs_handle_t h;
-    uint8_t v = 1; /* 既定: ストレージ有効 */
+    uint8_t v = USB_MODE_KM_MSC; /* 既定: ストレージ有効・CDC なし */
     if (nvs_open("remkm", NVS_READONLY, &h) == ESP_OK) {
         nvs_get_u8(h, "msc", &v);
         nvs_close(h);
     }
-    return v != 0;
+    return v < USB_MODE_COUNT ? (usb_mode_t)v : USB_MODE_KM_MSC;
 }
 
-static void nvs_set_msc(bool en)
+static void nvs_set_usb_mode(usb_mode_t mode)
 {
     nvs_handle_t h;
     if (nvs_open("remkm", NVS_READWRITE, &h) == ESP_OK) {
-        nvs_set_u8(h, "msc", en ? 1 : 0);
+        nvs_set_u8(h, "msc", mode);
         nvs_commit(h);
         nvs_close(h);
     }
@@ -115,17 +117,18 @@ static void handle(uint8_t type, uint8_t seq, const uint8_t *p, size_t len)
         buf[0] = PROTO_VERSION;
         buf[1] = usb_km_mounted();
         buf[2] = usb_km_leds();
-        buf[3] = s_msc_enabled;
+        buf[3] = s_usb_mode;
         buf[4] = storage_owner();
         memcpy(&buf[5], &kib, 4);
-        memcpy(&buf[9], FW_VERSION, strlen(FW_VERSION));
-        link_resp(seq, ST_OK, buf, 9 + strlen(FW_VERSION));
+        buf[9] = cdc_relay_dtr();
+        memcpy(&buf[10], FW_VERSION, strlen(FW_VERSION));
+        link_resp(seq, ST_OK, buf, 10 + strlen(FW_VERSION));
         return;
     }
     case T_MSC_ENABLE:
-        if (len < 1) break;
-        if ((p[0] != 0) != s_msc_enabled) {
-            nvs_set_msc(p[0] != 0);
+        if (len < 1 || p[0] >= USB_MODE_COUNT) break;
+        if (p[0] != s_usb_mode) {
+            nvs_set_usb_mode((usb_mode_t)p[0]);
             link_resp(seq, ST_OK, NULL, 0);
             usb_km_release_all();
             xTaskCreate(restart_task, "restart", 2048, NULL, 1, NULL); /* 再起動で USB を再列挙 */
@@ -141,6 +144,9 @@ static void handle(uint8_t type, uint8_t seq, const uint8_t *p, size_t len)
             esp_err_t err = storage_set_owner(p[0] ? MEDIA_REMOTE : MEDIA_LOCAL);
             link_resp(seq, err == ESP_OK ? ST_OK : ST_ERR, NULL, 0);
         }
+        return;
+    case T_CDC_WRITE:
+        link_resp(seq, cdc_relay_write(p, len), NULL, 0);
         return;
     case T_FS_LIST: {
         uint16_t start = 0;
@@ -290,12 +296,14 @@ void app_main(void)
     link_start(LINK_BAUD, handle);
     ESP_LOGI(TAG, "remkm firmware " FW_VERSION);
 
-    s_msc_enabled = nvs_get_msc();
-    if (s_msc_enabled && storage_init(DISK_BYTES, on_owner) != ESP_OK) {
-        ESP_LOGE(TAG, "storage init failed; continuing without MSC");
-        s_msc_enabled = false;
+    s_usb_mode = nvs_get_usb_mode();
+    if (s_usb_mode != USB_MODE_KM && storage_init(DISK_BYTES, on_owner) != ESP_OK) {
+        ESP_LOGE(TAG, "storage init failed; continuing without MSC and CDC");
+        s_usb_mode = USB_MODE_KM; /* CDC だけの構成は作らない（スクリプトの置き場所がない） */
     }
-    usb_km_start(s_msc_enabled, on_led, on_usb_state);
+    if (usb_km_start(s_usb_mode, on_led, on_usb_state) == ESP_OK && s_usb_mode == USB_MODE_KM_MSC_CDC) {
+        cdc_relay_start();
+    }
     if (ble_link_start() != ESP_OK) {
         ESP_LOGE(TAG, "ble init failed; UART only");
     }

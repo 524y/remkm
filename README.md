@@ -141,8 +141,25 @@ python -m remkm.cli get from_remote.log
 python -m remkm.cli ls               # サイズ・更新日時・名前
 python -m remkm.cli pull [DIR]       # 全ファイルを DIR（既定 ~/remkm-storage、$REMKM_DIR で変更）へ上書きコピー。
                                      # 一時的に media local にし、終わったら元が remote なら戻す（--keep-local で戻さない）
-python -m remkm.cli msc off|on       # ストレージ機能自体の ON/OFF（USB 再接続、PID が変わる）
+python -m remkm.cli msc off|on|cdc   # USB 構成: off=KM のみ / on=KM+ストレージ / cdc=KM+ストレージ+仮想シリアル
+                                     # （NVS に保存。USB 再接続、PID が変わる）
 ```
+
+## 仮想シリアル（CDC、クリップボード共有の準備）
+
+`msc cdc` にすると、リモート PC に仮想シリアル（CDC-ACM）が現れる（Windows 10 以降は標準ドライバで COM ポート、
+Linux は `/dev/ttyACM*`）。ESP32 はバイト列を手元 PC との間で中継するだけで、中身は解釈しない
+（クリップボードの形式は手元アプリとリモートのスクリプトで決める。docs/design-clipboard.md）。
+
+```sh
+python -m remkm.cli msc cdc          # CDC 付きの構成にする（303A:4A12）
+python -m remkm.cli cdc send "text"  # リモートへ送る（省略時は標準入力）。リモートでポートが開かれていないとエラー
+python -m remkm.cli cdc cat          # リモートから届いたものを表示し続ける（ポートの開閉も表示）
+```
+
+- CDC 付きの構成では、HID（キーボード・マウス・Consumer・System・絶対ポインタ）を 1 つのインターフェースにまとめている
+  （ESP32-S3 の USB は IN エンドポイントが EP0 を含めて 5 個までのため）。BIOS などがブートプロトコルにしたときは
+  キーボードだけが使える
 
 ## テスト
 
@@ -157,6 +174,6 @@ sg input -c ".venv/bin/python -I host/tests/e2e.py --port ble"   # BLE 経由（
 
 - ボードの USB-OTG パッドはショートしないこと（2 台の PC の VBUS が逆流する）
 - CH343 のポートは DTR=1, RTS=1 のまま開く（変えると ESP32 がリセットされる）。`python -m remkm.cli reset` でリセット
-- keyd 使用時は `/etc/keyd/*.conf` の `[ids]` に `-303a:4a10` `-303a:4a11` を入れて ESP32 を除外する
+- keyd 使用時は `/etc/keyd/*.conf` の `[ids]` に `-303a:4a10` `-303a:4a11` `-303a:4a12` を入れて ESP32 を除外する
 - Linux の `udisksctl power-off` は USB ポートごと切るので、リモート側では unmount / eject を使う
-- VID/PID（303A:4A10 / 4A11）は試作用の仮値
+- VID/PID（303A:4A10 / 4A11 / 4A12）は試作用の仮値

@@ -9,6 +9,7 @@
   - [x] USB ストレージ: Windows の「取り出し」で自動的に local へ切り替わるか、remote へ戻したときにドライブが再認識されるか
     （fw 0.9.1 で対応。Win11 VM で DeviceIoControl による取り出しで確認。エクスプローラーからの手操作は未確認）
   - [ ] ストレージ ON/OFF（PID 切替）でドライバが正しく割り当たるか
+  - [ ] 4A12: HID を 1 インターフェースにまとめた構成でキーボード・マウス・絶対ポインタ・Consumer が使えるか
   - [ ] 手元アプリの自動同期: 切替でドライブが消える/現れるときの挙動、書き込み途中で切り替えた場合
 - [ ] BIOS/UEFI 画面でキーボードが使えるか（Boot プロトコル）
 - [ ] BLE: CLI を続けて実行すると、ときどき接続直後に TimeoutError / 「BLE が切断されました」になる（2026-12-06。再実行で通る）
@@ -29,7 +30,8 @@
 ## クリップボード共有（設計: docs/design-clipboard.md）
 
 - [x] 手順 1: 起動時はストレージをリモートに見せない（media local で起動）・手元アプリ終了時に同期して local（`--on-exit`）
-- [ ] 手順 2: CDC-ACM の追加（PID 4A12）と中継フレーム（proto v6）。手元 Linux の ttyACM で E2E
+- [x] 手順 2: CDC-ACM の追加（PID 4A12）と中継フレーム（proto v6、fw 0.10.0）。手元 Linux の ttyACM で E2E
+  - [ ] 4A12（HID を 1 インターフェースにまとめた構成）のブートプロトコルで、BIOS/UEFI でキーボードが使えるか
 - [ ] 手順 3: 手元アプリのクリップボード共有（`--clip off|manual|auto`、wl-clipboard / xclip）
 - [ ] 手順 4: Windows 側のスクリプト（remkm.cmd / clip.ps1）とストレージへの配置。Windows 実機で確認
 - [ ] 手順 5: ローカルへ戻る前にリモートで取り出し（EJECT → EVENT_MEDIA を待って同期）

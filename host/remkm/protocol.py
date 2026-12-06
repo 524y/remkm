@@ -1,4 +1,4 @@
-"""remkm シリアルプロトコル v5（docs/protocol.md）のエンコード・デコード。"""
+"""remkm シリアルプロトコル v6（docs/protocol.md）のエンコード・デコード。"""
 
 from __future__ import annotations
 
@@ -26,6 +26,7 @@ FS_READ_Z = 0x27
 BLE_PAIR = 0x30
 BLE_UNPAIR = 0x31
 BLE_STATUS = 0x32
+CDC_WRITE = 0x40
 
 # device -> host
 RESP = 0x80
@@ -33,12 +34,21 @@ EVENT_LED = 0x81
 LOG = 0x82
 EVENT_USB = 0x83
 EVENT_MEDIA = 0x84
+EVENT_CDC = 0x85
+EVENT_CDC_STATE = 0x86
 
 FOCUS_LOCAL, FOCUS_REMOTE, FOCUS_NONE = 0, 1, 2
 LINK_UART, LINK_BLE = 0, 1
 LINK_NAMES = {LINK_UART: "uart", LINK_BLE: "ble"}
 
-STATUS_NAMES = {0: "OK", 1: "ERR", 2: "BAD_REQUEST", 3: "BUSY", 4: "NOT_FOUND", 5: "NO_SPACE", 6: "DISABLED", 7: "DENIED"}
+STATUS_NAMES = {0: "OK", 1: "ERR", 2: "BAD_REQUEST", 3: "BUSY", 4: "NOT_FOUND", 5: "NO_SPACE", 6: "DISABLED", 7: "DENIED",
+                8: "NOT_OPEN"}
+ST_BUSY = 3
+ST_NOT_OPEN = 8
+
+# USB 構成（MSC_ENABLE の値）
+USB_KM, USB_KM_MSC, USB_KM_MSC_CDC = 0, 1, 2
+USB_MODE_NAMES = {USB_KM: "off", USB_KM_MSC: "on", USB_KM_MSC_CDC: "cdc"}
 
 MAX_PAYLOAD = 1024
 

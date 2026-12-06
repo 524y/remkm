@@ -1,6 +1,6 @@
 # 設計メモ: クリップボード共有（CDC）とストレージの扱いの見直し
 
-状態: 手順 1 は実装済み（fw 0.9.0）。手順 2 以降は設計中。実装の進み具合は docs/TODO.md の「クリップボード共有」。
+状態: 手順 1（fw 0.9.0）と手順 2（fw 0.10.0、proto v6）は実装済み。手順 3 以降は設計中。実装の進み具合は docs/TODO.md の「クリップボード共有」。
 
 ## 目的と前提
 
@@ -81,24 +81,43 @@ A を使ってみて、ドライブが消えたり現れたりするのが気に
 |---|---|---|
 | KM のみ | 303A:4A10 | 既存 |
 | KM + ストレージ | 303A:4A11 | 既存 |
-| KM + ストレージ + CDC | 303A:4A12（新規） | 上記 + CDC-ACM（IAD 付き） |
+| KM + ストレージ + CDC | 303A:4A12（新規） | HID 1 つ（キーボード・マウス・Consumer・System・絶対ポインタを Report ID で）+ MSC + CDC-ACM（IAD 付き） |
 
 - Windows はデバイス構成を VID/PID ごとに覚えるので、構成を変えるときは PID も変える
 - CDC だけ（ストレージなし）のモードは作らない（スクリプトの置き場所がないため）
-- 切り替え方法は未決（`MSC_ENABLE` に値を足す / 新しいコマンド）。NVS に保存し USB を再列挙するのは `MSC_ENABLE` と同じ
-- keyd の除外（`/etc/keyd/*.conf` の `[ids]`）に `-303a:4a12` を足す必要がある（README・CLAUDE.md も更新）
+- 切り替え: `MSC_ENABLE` の値を 0=KM のみ / 1=KM+ストレージ / 2=KM+ストレージ+CDC にした（CLI は `msc off|on|cdc`）。
+  構成が 1 つの値で決まり PID と 1 対 1 になる。NVS のキーも今までと同じ。新品の既定は 1 のまま（CDC は明示的に有効にする）
+- keyd の除外（`/etc/keyd/*.conf` の `[ids]`）に `-303a:4a12` を足す（README・CLAUDE.md に記載）
+- **HID を 1 インターフェースにまとめた理由**（実装時に判明）: ESP32-S3 の USB は IN エンドポイントが EP0 を含めて 5 個まで
+  （GHWCFG4.INEps=4 を実機で確認。TinyUSB の設定値は 1 つ多い）。4A11 はすでに EP0 以外を 4 個使っていて、CDC は 2 個
+  （通知・データ）要る。絶対ポインタをマウス側にまとめただけでは 5 個で足りず、Linux で `can't set config` になった。
+  キーボードの HID インターフェース（Boot サブクラス）に全レポートを Report ID で入れ、IN を 4 個にした。
+  ホストがブートプロトコルにしたとき（BIOS 等）は Report ID なしのキーボードだけ送る。4A10 / 4A11 の構成は変えていない
+  - Linux はキーボード・Consumer・System を 1 つの入力デバイスに、マウスと絶対ポインタ（コレクションを Pointer にした）を別々にする
+  - 却下: CDC の通知エンドポイントを省く（規格外で、Windows の usbser.sys が認識するか不明）、
+    CDC をやめてベンダー HID で運ぶ（Windows 側で hid.dll を呼ぶ必要があり設計の見直しが大きい）
 
-### フレーム（proto v6、案）
+### フレーム（proto v6）
 
 ESP32 は CDC のバイト列をそのまま中継する。
 
 | 向き | type | 名前 | payload | 応答 |
 |---|---|---|---|---|
-| ホスト → デバイス | 0x40 | CDC_WRITE | data（最大 1024） | RESP（CDC の送信バッファに入れたら OK。入らなければ BUSY で、ホストは待って再送） |
+| ホスト → デバイス | 0x40 | CDC_WRITE | data（最大 1024） | RESP（CDC の送信バッファ 4 KiB に全部入れたら OK。入らなければ BUSY で、ホストは待って再送。ポートが開かれていなければ NOT_OPEN） |
 | デバイス → ホスト | 0x85 | EVENT_CDC | data | — |
 | デバイス → ホスト | 0x86 | EVENT_CDC_STATE | dtr:u8（リモートでポートが開かれているか） | — |
 
-- PING 応答にも CDC の状態（有効か・DTR）を足すかどうかは実装時に決める
+- PING 応答に CDC の状態を足した: `msc_enabled` の位置を `usb_mode`（0/1/2）にし、`fw_ver` の前に `cdc_dtr:u8` を入れた。
+  手元アプリが、スクリプトがすでにポートを開いている状態で起動しても DTR が分かるように
+- リモートでポートが開かれていない（DTR=0）ときの CDC_WRITE は捨てて新しい status `NOT_OPEN`(8) を返す。
+  TinyUSB は DTR=0 だと送信バッファを上書き可にするので、入れても古いデータが後で届くだけのため。
+  あわせて DTR が立ったときに送受信バッファを空にする（前の接続の残りを届けない）
+- ESP32 は DTR の変化を TinyUSB のコールバックと 100 ms ごとの確認（USB の切断ではコールバックが来ないため）で検出し、
+  EVENT_CDC_STATE を送る。状態はデータより先に送る
+- リモート → 手元は、送り先（UART / BLE）が遅いと ESP32 が CDC を読まなくなり、リモートには USB の NAK で待ってもらう。
+  手元 → リモートは、リモートが読まないと BUSY が続く（ホストの `cdc_write` は 5 秒で諦める）
+- ホストは CDC_WRITE を 1 つずつ応答を待って送る（BUSY の再送で順序が入れ替わらないように）。
+  速度（E2E、50 KB）: UART で手元 → リモート約 200 KiB/s・リモート → 手元約 350 KiB/s、BLE で約 22 KiB/s・約 59 KiB/s
 - EVENT_CDC は CDC を有効にしたときだけ送る。BLE（約 60 KiB/s）でも足りる量を想定（テキストのクリップボード）
 - 変更時は `docs/protocol.md`・`firmware/main/proto.h`・`host/remkm/protocol.py`（+ `device.py`）を同時に更新
 
@@ -191,7 +210,7 @@ ESP32 は CDC のバイト列をそのまま中継する。
   - この PC のハブ・ルートハブはポートごとの電源切替ができず（ganged / no power switching）、
     USB の電源断はソフトから再現できなかった。電源投入はつなぎ直し（手作業）で確認
 
-### 手順 2: CDC の追加と中継
+### 手順 2: CDC の追加と中継（実装済み、fw 0.10.0）
 
 - ファーム: CDC-ACM を足した構成（PID 4A12）、CDC_WRITE / EVENT_CDC / EVENT_CDC_STATE、proto v6
 - ホスト: `protocol.py` / `device.py`、確認用に `remkm.cli` に CDC の送受信（例: `cdc send` / `cdc cat`）
@@ -202,6 +221,14 @@ ESP32 は CDC のバイト列をそのまま中継する。
   - 注意: ModemManager が新しい ttyACM に AT コマンドを送ることがある。E2E が乱れるなら udev で
     `ENV{ID_MM_DEVICE_IGNORE}="1"` を付ける（303a:4a12 に限定）
   - keyd の除外に 4a12 を足さないとキーボード E2E ができない
+- 確認結果（2026-12-06）:
+  - E2E（`test_cdc`）: 開く前の NOT_OPEN、開閉の EVENT_CDC_STATE と PING の dtr、0x00 を含む 1 B〜50 KB の両方向、
+    両方向同時、閉じた後の NOT_OPEN、開き直したとき古いデータが届かないこと。UART 64/64、BLE 69/69
+  - 4A12 でも既存の E2E（キーボード・Consumer・System・マウス・絶対ポインタ・ストレージ・同期）がすべて通る
+  - CDC は Linux では `/dev/serial/by-id/usb-remkm_*-if02`（HID をまとめたのでインターフェース番号は 2）
+  - ModemManager は動いているが、E2E は乱れなかった（CDC のプロトコルを AT コマンドなし（0）にしているため、
+    既定の strict ポリシーでは調べに来ないと思われる）。udev の除外は入れていない
+  - 未確認: ブートプロトコル（BIOS）でのキーボード
 
 ### 手順 3: 手元アプリのクリップボード共有（Linux 側）
 

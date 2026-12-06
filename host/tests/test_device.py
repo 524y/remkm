@@ -16,6 +16,9 @@ class FakeSerial:
     files: dict[str, bytearray] = {}
     drop: set[int] = set()
     proto = 3
+    cdc_open = True
+    cdc_busy = 0  # この回数だけ CDC_WRITE に BUSY を返す
+    cdc_rx = bytearray()
 
     def __init__(self):
         self.port = self.baudrate = self.timeout = None
@@ -53,7 +56,19 @@ class FakeSerial:
 
     def handle(self, ftype, p):
         if ftype == P.PING:
+            if FakeSerial.proto >= 6:
+                return (bytes([0, FakeSerial.proto, 1, 0, P.USB_KM_MSC_CDC, 0]) + struct.pack("<I", 4096)
+                        + bytes([FakeSerial.cdc_open]) + b"0.10.0")
             return bytes([0, FakeSerial.proto, 0, 0, 1, 0]) + struct.pack("<I", 4096) + b"t"
+        if ftype == P.CDC_WRITE:
+            if not FakeSerial.cdc_open:
+                return bytes([P.ST_NOT_OPEN])
+            if FakeSerial.cdc_busy:
+                FakeSerial.cdc_busy -= 1
+                return bytes([P.ST_BUSY])
+            assert len(p) <= P.MAX_PAYLOAD
+            FakeSerial.cdc_rx += p
+            return b"\x00"
         if ftype == P.FS_READ:
             off, n = struct.unpack("<IH", p[:6])
             return b"\x00" + bytes(FakeSerial.files[p[6:].decode()][off:off + n])
@@ -167,6 +182,47 @@ def test_gives_up_after_retries(dev):
     with pytest.raises(D.DeviceTimeout):
         dev.pipeline(P.FS_READ, [struct.pack("<IH", 0, 10) + b"f"], timeout=0.05, retries=2)
     assert dev._resp == {}
+
+
+def test_ping_v5_and_v6(dev):
+    st = dev.ping()
+    assert (st.msc_enabled, st.usb_mode, st.cdc_dtr, st.fw_ver) == (True, P.USB_KM_MSC, False, "t")
+    FakeSerial.proto = 6
+    try:
+        st = dev.ping()
+        assert (st.proto_ver, st.usb_mounted, st.msc_enabled, st.usb_mode, st.cdc_dtr, st.disk_kib, st.fw_ver) == \
+            (6, True, True, P.USB_KM_MSC_CDC, True, 4096, "0.10.0")
+        assert dev.cdc_dtr
+    finally:
+        FakeSerial.proto = 3
+
+
+def test_cdc_write_chunks_and_busy_retry(dev):
+    FakeSerial.cdc_rx = bytearray()
+    FakeSerial.cdc_open, FakeSerial.cdc_busy = True, 3
+    data = bytes(range(256)) * 9  # 2304 バイト → 3 フレーム
+    dev.cdc_write(data)
+    assert bytes(FakeSerial.cdc_rx) == data
+    assert FakeSerial.cdc_busy == 0
+
+
+def test_cdc_write_not_open(dev):
+    FakeSerial.cdc_open = False
+    try:
+        with pytest.raises(D.DeviceError) as ei:
+            dev.cdc_write(b"x")
+        assert ei.value.status == P.ST_NOT_OPEN
+    finally:
+        FakeSerial.cdc_open = True
+
+
+def test_cdc_state_event(dev):
+    dev.ser.rx.put(P.encode_frame(P.EVENT_CDC_STATE, 0, b"\x01"))
+    import time
+    end = time.time() + 1
+    while not dev.cdc_dtr and time.time() < end:
+        time.sleep(0.01)
+    assert dev.cdc_dtr
 
 
 def test_ble_commands(dev):

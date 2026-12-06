@@ -1,4 +1,6 @@
-/* USB 複合デバイス: HID キーボード(Boot) / HID 相対マウス / HID 絶対ポインタ / MSC(任意) */
+/* USB 複合デバイス: HID キーボード(Boot) / HID 相対マウス / HID 絶対ポインタ / MSC(任意) / CDC-ACM(任意)
+ * ESP32-S3 の IN エンドポイントは EP0 を含めて 5 個まで（GHWCFG4.INEps=4 を実機で確認。TinyUSB の設定値 5 は EP0 を除いた数で 1 つ多い）。
+ * CDC 付き（4A12）は CDC が IN を 2 個使うので、HID を 1 つのインターフェース（Boot キーボード＋Report ID）にまとめる。 */
 #include "usb_km.h"
 
 #include <string.h>
@@ -16,9 +18,12 @@ static const char *TAG = "usb_km";
 #define REMKM_VID 0x303A
 #define PID_KM 0x4A10
 #define PID_KM_MSC 0x4A11
+#define PID_KM_MSC_CDC 0x4A12
 #define KEEPALIVE_TIMEOUT_US (1000 * 1000)
 
 enum { ITF_KBD = 0, ITF_MOUSE, ITF_ABS, ITF_MSC, ITF_TOTAL_MSC };
+/* CDC 付き: HID は 1 インターフェース（HID インスタンス 0 = HID_KBD）にまとめる */
+enum { ITF3_HID = 0, ITF3_MSC, ITF3_CDC, ITF3_CDC_DATA, ITF3_TOTAL };
 enum { HID_KBD = 0, HID_MOUSE = 1, HID_ABS = 2 };
 
 #define EP_KBD 0x81
@@ -26,6 +31,13 @@ enum { HID_KBD = 0, HID_MOUSE = 1, HID_ABS = 2 };
 #define EP_ABS 0x83
 #define EP_MSC_OUT 0x04
 #define EP_MSC_IN 0x84
+/* CDC 付きの構成（IN は 0x81..0x84 の 4 個） */
+#define EP3_HID 0x81
+#define EP3_MSC_OUT 0x02
+#define EP3_MSC_IN 0x82
+#define EP3_CDC_NOTIF 0x83
+#define EP3_CDC_OUT 0x04
+#define EP3_CDC_IN 0x84
 
 /* ---- report descriptors ---------------------------------------------- */
 static const uint8_t desc_kbd[] = {TUD_HID_REPORT_DESC_KEYBOARD()};
@@ -33,51 +45,71 @@ static const uint8_t desc_kbd[] = {TUD_HID_REPORT_DESC_KEYBOARD()};
 #define RID_MOUSE 1
 #define RID_CONSUMER 2
 #define RID_SYSTEM 3
+#define RID_ABS 4 /* 以下は CDC 付きの構成でだけ使う */
+#define RID_KBD 5
 
 /* 相対マウス (Report ID 1): buttons(5bit) X,Y(int16) wheel(int8) AC pan(int8)
  * Consumer Control (Report ID 2): usage(u16) x2  音量・再生・明るさ等 */
-static const uint8_t desc_mouse[] = {
-    0x05, 0x01, 0x09, 0x02, 0xA1, 0x01,             /* Usage Page GD, Usage Mouse, Collection App */
-    0x85, RID_MOUSE,                                /*   Report ID */
-    0x09, 0x01, 0xA1, 0x00,                         /*   Usage Pointer, Collection Physical */
-    0x05, 0x09, 0x19, 0x01, 0x29, 0x05,             /*     Buttons 1..5 */
-    0x15, 0x00, 0x25, 0x01, 0x95, 0x05, 0x75, 0x01, 0x81, 0x02,
-    0x95, 0x01, 0x75, 0x03, 0x81, 0x03,             /*     padding */
-    0x05, 0x01, 0x09, 0x30, 0x09, 0x31,             /*     X, Y */
-    0x16, 0x01, 0x80, 0x26, 0xFF, 0x7F, 0x75, 0x10, 0x95, 0x02, 0x81, 0x06,
-    0x09, 0x38,                                     /*     Wheel */
-    0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06,
-    0x05, 0x0C, 0x0A, 0x38, 0x02,                   /*     AC Pan */
-    0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06,
-    0xC0, 0xC0,
-    0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01,             /* Usage Page Consumer, Usage Consumer Control, Collection App */
-    0x85, RID_CONSUMER,
-    0x15, 0x00, 0x26, 0xFF, 0x03, 0x19, 0x00, 0x2A, 0xFF, 0x03, /* Logical/Usage 0..0x3FF */
-    0x75, 0x10, 0x95, 0x02, 0x81, 0x00,             /* 2 x 16bit, Input (Data, Array) */
-    0xC0,
-    /* System Control (Report ID 3): Generic Desktop の usage を直接値として送る（2 個まで）
-     * 例: 0xA9 System Microphone Mute, 0xB5 System Display Toggle Int/Ext */
-    0x05, 0x01, 0x09, 0x80, 0xA1, 0x01,             /* Usage Page GD, Usage System Control, Collection App */
-    0x85, RID_SYSTEM,
-    0x15, 0xA0, 0x26, 0xB7, 0x00, 0x19, 0xA0, 0x29, 0xB7, /* Logical/Usage 0xA0..0xB7（電源・スリープ 0x81-0x83 は含めない） */
-    0x75, 0x08, 0x95, 0x02, 0x81, 0x00,             /* 2 x 8bit, Input (Data, Array) */
+#define DESC_MOUSE_BODY \
+    0x05, 0x01, 0x09, 0x02, 0xA1, 0x01,             /* Usage Page GD, Usage Mouse, Collection App */ \
+    0x85, RID_MOUSE,                                /*   Report ID */ \
+    0x09, 0x01, 0xA1, 0x00,                         /*   Usage Pointer, Collection Physical */ \
+    0x05, 0x09, 0x19, 0x01, 0x29, 0x05,             /*     Buttons 1..5 */ \
+    0x15, 0x00, 0x25, 0x01, 0x95, 0x05, 0x75, 0x01, 0x81, 0x02, \
+    0x95, 0x01, 0x75, 0x03, 0x81, 0x03,             /*     padding */ \
+    0x05, 0x01, 0x09, 0x30, 0x09, 0x31,             /*     X, Y */ \
+    0x16, 0x01, 0x80, 0x26, 0xFF, 0x7F, 0x75, 0x10, 0x95, 0x02, 0x81, 0x06, \
+    0x09, 0x38,                                     /*     Wheel */ \
+    0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06, \
+    0x05, 0x0C, 0x0A, 0x38, 0x02,                   /*     AC Pan */ \
+    0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06, \
+    0xC0, 0xC0, \
+    0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01,             /* Usage Page Consumer, Usage Consumer Control, Collection App */ \
+    0x85, RID_CONSUMER, \
+    0x15, 0x00, 0x26, 0xFF, 0x03, 0x19, 0x00, 0x2A, 0xFF, 0x03, /* Logical/Usage 0..0x3FF */ \
+    0x75, 0x10, 0x95, 0x02, 0x81, 0x00,             /* 2 x 16bit, Input (Data, Array) */ \
+    0xC0, \
+    /* System Control (Report ID 3): Generic Desktop の usage を直接値として送る（2 個まで） \
+     * 例: 0xA9 System Microphone Mute, 0xB5 System Display Toggle Int/Ext */ \
+    0x05, 0x01, 0x09, 0x80, 0xA1, 0x01,             /* Usage Page GD, Usage System Control, Collection App */ \
+    0x85, RID_SYSTEM, \
+    0x15, 0xA0, 0x26, 0xB7, 0x00, 0x19, 0xA0, 0x29, 0xB7, /* Logical/Usage 0xA0..0xB7（電源・スリープ 0x81-0x83 は含めない） */ \
+    0x75, 0x08, 0x95, 0x02, 0x81, 0x00,             /* 2 x 8bit, Input (Data, Array) */ \
+    0xC0
+
+static const uint8_t desc_mouse[] = {DESC_MOUSE_BODY};
+
+/* 絶対ポインタの中身（Physical コレクション）: buttons(5bit) X,Y(0..32767) wheel pan */
+#define DESC_ABS_BODY \
+    0x09, 0x01, 0xA1, 0x00, \
+    0x05, 0x09, 0x19, 0x01, 0x29, 0x05, \
+    0x15, 0x00, 0x25, 0x01, 0x95, 0x05, 0x75, 0x01, 0x81, 0x02, \
+    0x95, 0x01, 0x75, 0x03, 0x81, 0x03, \
+    0x05, 0x01, 0x09, 0x30, 0x09, 0x31, \
+    0x15, 0x00, 0x26, 0xFF, 0x7F, 0x35, 0x00, 0x46, 0xFF, 0x7F, 0x75, 0x10, 0x95, 0x02, 0x81, 0x02, \
+    0x09, 0x38, \
+    0x15, 0x81, 0x25, 0x7F, 0x35, 0x00, 0x45, 0x00, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06, \
+    0x05, 0x0C, 0x0A, 0x38, 0x02, \
+    0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06, \
+    0xC0
+
+/* 絶対ポインタ（独立したインターフェース、Report ID なし） */
+static const uint8_t desc_abs[] = {
+    0x05, 0x01, 0x09, 0x02, 0xA1, 0x01,
+    DESC_ABS_BODY,
     0xC0,
 };
 
-/* 絶対ポインタ: buttons(5bit) X,Y(0..32767) wheel pan */
-static const uint8_t desc_abs[] = {
-    0x05, 0x01, 0x09, 0x02, 0xA1, 0x01,
-    0x09, 0x01, 0xA1, 0x00,
-    0x05, 0x09, 0x19, 0x01, 0x29, 0x05,
-    0x15, 0x00, 0x25, 0x01, 0x95, 0x05, 0x75, 0x01, 0x81, 0x02,
-    0x95, 0x01, 0x75, 0x03, 0x81, 0x03,
-    0x05, 0x01, 0x09, 0x30, 0x09, 0x31,
-    0x15, 0x00, 0x26, 0xFF, 0x7F, 0x35, 0x00, 0x46, 0xFF, 0x7F, 0x75, 0x10, 0x95, 0x02, 0x81, 0x02,
-    0x09, 0x38,
-    0x15, 0x81, 0x25, 0x7F, 0x35, 0x00, 0x45, 0x00, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06,
-    0x05, 0x0C, 0x0A, 0x38, 0x02,
-    0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06,
-    0xC0, 0xC0,
+/* CDC 付きの構成: キーボード（Report ID 5）＋ desc_mouse の中身 ＋ 絶対ポインタ（Report ID 4）を 1 つに。
+ * 絶対ポインタのアプリケーションコレクションは Mouse ではなく Pointer にして、OS が相対マウスとは別の入力デバイスとして扱うようにする。
+ * ホスト（BIOS 等）がブートプロトコルにしたときは Report ID なしのキーボードだけを送る */
+static const uint8_t desc_combo[] = {
+    TUD_HID_REPORT_DESC_KEYBOARD(HID_REPORT_ID(RID_KBD)),
+    DESC_MOUSE_BODY,
+    0x05, 0x01, 0x09, 0x01, 0xA1, 0x01,             /* Usage Page GD, Usage Pointer, Collection App */
+    0x85, RID_ABS,
+    DESC_ABS_BODY,
+    0xC0,
 };
 
 typedef struct __attribute__((packed)) {
@@ -128,6 +160,15 @@ static const uint8_t s_cfg_km_msc[] = {
     TUD_MSC_DESCRIPTOR(ITF_MSC, 7, EP_MSC_OUT, EP_MSC_IN, 64),
 };
 
+#define CFG_LEN_KM_MSC_CDC (TUD_CONFIG_DESC_LEN + TUD_HID_DESC_LEN + TUD_MSC_DESC_LEN + TUD_CDC_DESC_LEN)
+
+static const uint8_t s_cfg_km_msc_cdc[] = {
+    TUD_CONFIG_DESCRIPTOR(1, ITF3_TOTAL, 0, CFG_LEN_KM_MSC_CDC, TUSB_DESC_CONFIG_ATT_REMOTE_WAKEUP, 100),
+    TUD_HID_DESCRIPTOR(ITF3_HID, 4, HID_ITF_PROTOCOL_KEYBOARD, sizeof(desc_combo), EP3_HID, 16, 1),
+    TUD_MSC_DESCRIPTOR(ITF3_MSC, 7, EP3_MSC_OUT, EP3_MSC_IN, 64),
+    TUD_CDC_DESCRIPTOR(ITF3_CDC, 6, EP3_CDC_NOTIF, 8, EP3_CDC_OUT, EP3_CDC_IN, 64),
+};
+
 static char s_serial[16];
 static const char *s_strings[] = {
     (const char[]){0x09, 0x04},  /* 0: English */
@@ -136,9 +177,10 @@ static const char *s_strings[] = {
     s_serial,                    /* 3: Serial */
     "remkm Keyboard",            /* 4 */
     "remkm Mouse",               /* 5 */
-    "remkm Absolute Pointer",    /* 6 */
+    "remkm Absolute Pointer",    /* 6（CDC 付きの構成では "remkm Serial"） */
     "remkm Storage",             /* 7 */
-};
+};  /* esp_tinyusb の上限は 8 個 */
+static bool s_combo; /* HID を 1 インターフェースにまとめた構成（CDC 付き） */
 
 /* ---- state ------------------------------------------------------------ */
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -321,20 +363,34 @@ static void km_task(void *arg)
         if (!tud_mounted() || tud_suspended()) {
             continue;
         }
+        /* まとめた構成では全レポートが 1 つのエンドポイントを使う（1 ms に 1 つ、キーボード優先） */
+        const uint8_t mouse_inst = s_combo ? HID_KBD : HID_MOUSE;
+        const uint8_t abs_inst = s_combo ? HID_KBD : HID_ABS;
+        const bool boot = s_combo && tud_hid_n_get_protocol(HID_KBD) == HID_PROTOCOL_BOOT;
         uint8_t kr[8];
         if (tud_hid_n_ready(HID_KBD) && xQueueReceive(s_kbd_q, kr, 0) == pdTRUE) {
-            tud_hid_n_report(HID_KBD, 0, kr, sizeof(kr));
+            tud_hid_n_report(HID_KBD, s_combo && !boot ? RID_KBD : 0, kr, sizeof(kr));
+        }
+        if (boot) { /* ブートプロトコル中はキーボード以外を送れない。溜めずに捨てる */
+            xQueueReset(s_mouse_q);
+            xQueueReset(s_cons_q);
+            xQueueReset(s_sys_q);
+            taskENTER_CRITICAL(&s_mux);
+            s_dx = s_dy = s_wheel = s_pan = 0;
+            s_mouse_dirty = s_abs_dirty = false;
+            taskEXIT_CRITICAL(&s_mux);
+            continue;
         }
         mouse_report_t mr;
         uint16_t cr[2];
         uint8_t sr[2];
-        if (tud_hid_n_ready(HID_MOUSE) && xQueueReceive(s_cons_q, cr, 0) == pdTRUE) {
-            tud_hid_n_report(HID_MOUSE, RID_CONSUMER, cr, sizeof(cr));
-        } else if (tud_hid_n_ready(HID_MOUSE) && xQueueReceive(s_sys_q, sr, 0) == pdTRUE) {
-            tud_hid_n_report(HID_MOUSE, RID_SYSTEM, sr, sizeof(sr));
-        } else if (tud_hid_n_ready(HID_MOUSE) && xQueueReceive(s_mouse_q, &mr, 0) == pdTRUE) {
-            tud_hid_n_report(HID_MOUSE, RID_MOUSE, &mr, sizeof(mr));
-        } else if (s_mouse_dirty && uxQueueMessagesWaiting(s_mouse_q) == 0 && tud_hid_n_ready(HID_MOUSE)) {
+        if (tud_hid_n_ready(mouse_inst) && xQueueReceive(s_cons_q, cr, 0) == pdTRUE) {
+            tud_hid_n_report(mouse_inst, RID_CONSUMER, cr, sizeof(cr));
+        } else if (tud_hid_n_ready(mouse_inst) && xQueueReceive(s_sys_q, sr, 0) == pdTRUE) {
+            tud_hid_n_report(mouse_inst, RID_SYSTEM, sr, sizeof(sr));
+        } else if (tud_hid_n_ready(mouse_inst) && xQueueReceive(s_mouse_q, &mr, 0) == pdTRUE) {
+            tud_hid_n_report(mouse_inst, RID_MOUSE, &mr, sizeof(mr));
+        } else if (s_mouse_dirty && uxQueueMessagesWaiting(s_mouse_q) == 0 && tud_hid_n_ready(mouse_inst)) {
             mouse_report_t r;
             taskENTER_CRITICAL(&s_mux);
             r.buttons = s_btn;
@@ -344,16 +400,16 @@ static void km_task(void *arg)
             r.pan = (int8_t)take_clamped(&s_pan, 127);
             s_mouse_dirty = s_dx || s_dy || s_wheel || s_pan;
             taskEXIT_CRITICAL(&s_mux);
-            tud_hid_n_report(HID_MOUSE, RID_MOUSE, &r, sizeof(r));
+            tud_hid_n_report(mouse_inst, RID_MOUSE, &r, sizeof(r));
         }
-        if (s_abs_dirty && tud_hid_n_ready(HID_ABS)) {
+        if (s_abs_dirty && tud_hid_n_ready(abs_inst)) {
             abs_report_t r;
             taskENTER_CRITICAL(&s_mux);
             r = s_abs;
             s_abs.wheel = s_abs.pan = 0;
             s_abs_dirty = false;
             taskEXIT_CRITICAL(&s_mux);
-            tud_hid_n_report(HID_ABS, 0, &r, sizeof(r));
+            tud_hid_n_report(abs_inst, s_combo ? RID_ABS : 0, &r, sizeof(r));
         }
     }
 }
@@ -362,7 +418,7 @@ static void km_task(void *arg)
 uint8_t const *tud_hid_descriptor_report_cb(uint8_t instance)
 {
     switch (instance) {
-    case HID_KBD: return desc_kbd;
+    case HID_KBD: return s_combo ? desc_combo : desc_kbd;
     case HID_MOUSE: return desc_mouse;
     default: return desc_abs;
     }
@@ -371,7 +427,8 @@ uint8_t const *tud_hid_descriptor_report_cb(uint8_t instance)
 uint16_t tud_hid_get_report_cb(uint8_t instance, uint8_t report_id, hid_report_type_t report_type,
                                uint8_t *buffer, uint16_t reqlen)
 {
-    if (instance == HID_KBD && report_type == HID_REPORT_TYPE_INPUT && reqlen >= 8) {
+    if (instance == HID_KBD && report_type == HID_REPORT_TYPE_INPUT && reqlen >= 8 &&
+        (report_id == 0 || report_id == RID_KBD)) {
         taskENTER_CRITICAL(&s_mux);
         memcpy(buffer, s_kbd, 8);
         taskEXIT_CRITICAL(&s_mux);
@@ -383,7 +440,9 @@ uint16_t tud_hid_get_report_cb(uint8_t instance, uint8_t report_id, hid_report_t
 void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id, hid_report_type_t report_type,
                            uint8_t const *buffer, uint16_t bufsize)
 {
-    if (instance == HID_KBD && report_type == HID_REPORT_TYPE_OUTPUT && bufsize >= 1) {
+    /* まとめた構成では Report ID 5（ブートプロトコル中は 0）。TinyUSB が先頭の Report ID を取り除いて渡す */
+    if (instance == HID_KBD && report_type == HID_REPORT_TYPE_OUTPUT && bufsize >= 1 &&
+        (report_id == 0 || report_id == RID_KBD)) {
         s_leds = buffer[0];
         if (s_led_cb) s_led_cb(s_leds);
     }
@@ -403,8 +462,9 @@ static void usb_event_cb(tinyusb_event_t *event, void *arg)
     if (s_state_cb) s_state_cb(s_mounted, s_suspended);
 }
 
-esp_err_t usb_km_start(bool msc_enabled, usb_led_cb_t led_cb, usb_state_cb_t state_cb)
+esp_err_t usb_km_start(usb_mode_t mode, usb_led_cb_t led_cb, usb_state_cb_t state_cb)
 {
+    s_combo = mode == USB_MODE_KM_MSC_CDC;
     s_led_cb = led_cb;
     s_kbd_q = xQueueCreate(64, 8);
     s_mouse_q = xQueueCreate(32, sizeof(mouse_report_t));
@@ -414,8 +474,17 @@ esp_err_t usb_km_start(bool msc_enabled, usb_led_cb_t led_cb, usb_state_cb_t sta
     uint8_t mac[6];
     esp_read_mac(mac, ESP_MAC_WIFI_STA);
     snprintf(s_serial, sizeof(s_serial), "%02X%02X%02X%02X%02X%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-    s_dev_desc.idProduct = msc_enabled ? PID_KM_MSC : PID_KM;
-    s_strings[2] = msc_enabled ? "remkm KM+Storage" : "remkm KM";
+    static const uint16_t pids[] = {PID_KM, PID_KM_MSC, PID_KM_MSC_CDC};
+    static const char *const names[] = {"remkm KM", "remkm KM+Storage", "remkm KM+Storage+Serial"};
+    static const uint8_t *const cfgs[] = {s_cfg_km, s_cfg_km_msc, s_cfg_km_msc_cdc};
+    s_dev_desc.idProduct = pids[mode];
+    s_strings[2] = names[mode];
+    if (mode == USB_MODE_KM_MSC_CDC) { /* IAD を使う複合デバイス（Windows が CDC の 2 インターフェースを 1 つの機能として扱う） */
+        s_dev_desc.bDeviceClass = TUSB_CLASS_MISC;
+        s_dev_desc.bDeviceSubClass = MISC_SUBCLASS_COMMON;
+        s_dev_desc.bDeviceProtocol = MISC_PROTOCOL_IAD;
+        s_strings[6] = "remkm Serial"; /* 絶対ポインタ用の文字列は使わないので CDC に回す */
+    }
 
     tinyusb_config_t cfg = {
         .port = TINYUSB_PORT_FULL_SPEED_0,
@@ -424,7 +493,7 @@ esp_err_t usb_km_start(bool msc_enabled, usb_led_cb_t led_cb, usb_state_cb_t sta
             .device = &s_dev_desc,
             .string = s_strings,
             .string_count = sizeof(s_strings) / sizeof(s_strings[0]),
-            .full_speed_config = msc_enabled ? s_cfg_km_msc : s_cfg_km,
+            .full_speed_config = cfgs[mode],
         },
         .event_cb = usb_event_cb,
     };
@@ -434,6 +503,6 @@ esp_err_t usb_km_start(bool msc_enabled, usb_led_cb_t led_cb, usb_state_cb_t sta
         return err;
     }
     xTaskCreatePinnedToCore(km_task, "km", 4096, NULL, 6, NULL, 1);
-    ESP_LOGI(TAG, "USB started (PID %04X, msc=%d)", s_dev_desc.idProduct, msc_enabled);
+    ESP_LOGI(TAG, "USB started (PID %04X, mode=%d)", s_dev_desc.idProduct, mode);
     return ESP_OK;
 }

@@ -12,6 +12,7 @@ ESP32-S3 を USB HID（キーボード/マウス/メディアキー）+ MSC に�
   - `main.c` コマンド処理 / `usb_km.c` USB ディスクリプタ・HID 送信（キュー方式）/ `storage.c` PSRAM RAM ディスク MSC
   - `link.c` フレーム送受信と経路の調停（UART 優先）・ESP_LOG を LOG フレームへ / `frame.c` COBS + CRC16
   - `ble_link.c` BLE（NimBLE GATT）経路・ペアリング（UART から BLE_PAIR を受けたときだけ）
+  - `cdc_relay.c` CDC-ACM（リモートの仮想シリアル）とホストの間のバイト列の中継（USB 構成 cdc のとき）
 - `host/remkm/` — Python（pyserial, evdev, bleak）
   - `agent.py` 手元アプリ（入力の横取り・転送・ホットキー）/ `translate.py` evdev→HID 変換（I/O なしの純粋ロジック）
   - `device.py` デバイス通信（UART / BLE を選ぶ）/ `ble.py` BLE 経路（bleak）とペアリング（BlueZ D-Bus）
@@ -66,7 +67,7 @@ cd host && ../.venv/bin/python -m remkm.cli ping
 - **CH343 の自動リセット**: EN = RTS∧¬DTR、IO0 = DTR∧¬RTS。ポートは DTR=1, RTS=1 のまま開く
   （pyserial で False にすると一瞬 EN が L になりリセットされる）。リセットは `remkm.cli reset`
 - ポート名は `/dev/serial/by-id/usb-1a86_*` を使う（ttyACM 番号は接続順で変わる）
-- keyd が全キーボードを掴む環境では `/etc/keyd/*.conf` の `[ids]` に `-303a:4a10` `-303a:4a11` を入れる
+- keyd が全キーボードを掴む環境では `/etc/keyd/*.conf` の `[ids]` に `-303a:4a10` `-303a:4a11` `-303a:4a12` を入れる
   （入れないとキーボード E2E ができず、手元アプリで入力ループになる）
 - Linux の `udisksctl power-off` は USB ポートごと切断する。リモート側は unmount / eject を使う
 - UART の受信はまとめ待ちしない（`uart_read_bytes` を長いタイムアウトで呼ぶと押下と解放が同時に処理され、押下が消える）
@@ -75,7 +76,13 @@ cd host && ../.venv/bin/python -m remkm.cli ping
 - ホスト側 `serial.read(n)` は n バイトか timeout まで待つ。受信ループは `read(1)` + `in_waiting` で読む
 - 圧縮転送（FS_*_Z）は ESP32-S3 ROM の miniz。`tdefl` はスタックを多く使うので link_rx のスタックは 16 KiB
   （6 KiB ではスタックオーバーフローで再起動した）。ROM の tdefl は遅いので、デバイス側の圧縮（pull）は 4 倍以上縮むときだけ
-- VID/PID 303A:4A10（KM のみ）/ 303A:4A11（KM+ストレージ）は試作用の仮値
+- VID/PID 303A:4A10（KM のみ）/ 303A:4A11（KM+ストレージ）/ 303A:4A12（KM+ストレージ+CDC）は試作用の仮値
+- **ESP32-S3 の USB の IN エンドポイントは EP0 を含めて 5 個**（GHWCFG4.INEps=4 を実機で確認）。TinyUSB の
+  `ep_in_count = 5` は EP0 を除いた数で 1 つ多く、超えると Linux で `can't set config #1, error -32` になる。
+  4A12 は HID を 1 インターフェース（Boot キーボード＋Report ID）にまとめて IN を 4 個に収めている
+- esp_tinyusb の文字列ディスクリプタは 8 個まで（超えると `tinyusb_driver_install` が失敗し USB が出てこない）。
+  4A12 は絶対ポインタ用の 6 番を CDC の名前に使っている
+- 4A12 の CDC は Linux では `/dev/serial/by-id/usb-remkm_*-if02`（CH343 の `usb-1a86_*` と取り違えない）
 - esp_tinyusb の取り出し処理（`tud_msc_start_stop_cb`）は `auto_mount_off` だと何もしない。トップの `CMakeLists.txt` で
   リンク前に objcopy で弱いシンボルにし、`storage.c` の定義を使っている（TinyUSB 側に弱い既定実装があるので `--wrap` は効かない）
 - `sdkconfig.defaults` を変えても、既存の `sdkconfig` にその項目があると反映されない（`sdkconfig` は git 管理外。消して作り直す）。

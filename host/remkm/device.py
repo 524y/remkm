@@ -56,7 +56,9 @@ def open_ble(port: str):
 
 
 class DeviceError(Exception):
-    pass
+    def __init__(self, msg: str, status: int | None = None):
+        super().__init__(msg)
+        self.status = status  # 応答の status（P.ST_*）。応答がなかった等は None
 
 
 class DeviceTimeout(DeviceError):
@@ -68,6 +70,7 @@ READ_CHUNK = 1023  # FS_READ 1 回の最大長（RESP の payload 1024 - status 
 ZBLOCK_MAX = 8192  # FS_*_Z 1 回の伸長後の最大長（ファームの ZFS_BLOCK_MAX）
 Z_RESP_MAX = READ_CHUNK - 3  # FS_READ_Z 応答の data（flags, n の後）
 Z_MIN_FILE = 2048  # これより小さいファイルは圧縮しない
+CDC_CHUNK = P.MAX_PAYLOAD  # CDC_WRITE 1 回の最大長
 
 
 @dataclass
@@ -79,6 +82,8 @@ class Status:
     media_owner: int  # 0=local, 1=remote
     disk_kib: int
     fw_ver: str
+    usb_mode: int = P.USB_KM_MSC  # P.USB_KM / USB_KM_MSC / USB_KM_MSC_CDC（v5 以前は msc_enabled から）
+    cdc_dtr: bool = False         # リモートで CDC のポートが開かれている（v6 以降）
 
 
 class FsEntry(NamedTuple):
@@ -137,6 +142,7 @@ class Device:
         self.on_log = on_log
         self.on_event = on_event
         self.leds = 0
+        self.cdc_dtr = False  # PING（v6）と EVENT_CDC_STATE で更新
         self.proto_ver: int | None = None
         self._stop = False
         self._thread = threading.Thread(target=self._rx_loop, daemon=True)
@@ -201,7 +207,7 @@ class Device:
             self._resp.pop(seq, None)
         status = data[0] if data else 1
         if status != 0:
-            raise DeviceError(f"status={P.STATUS_NAMES.get(status, status)} (type=0x{ftype:02x})")
+            raise DeviceError(f"status={P.STATUS_NAMES.get(status, status)} (type=0x{ftype:02x})", status)
         return data[1:]
 
     def request(self, ftype: int, payload: bytes = b"", timeout: float = 2.0) -> bytes:
@@ -279,6 +285,8 @@ class Device:
                 else:
                     if ftype == P.EVENT_LED and payload:
                         self.leds = payload[0]
+                    elif ftype == P.EVENT_CDC_STATE and payload:
+                        self.cdc_dtr = bool(payload[0])
                     if self.on_event:
                         self.on_event(ftype, payload)
 
@@ -313,13 +321,41 @@ class Device:
     # --- control ---------------------------------------------------------
     def ping(self) -> Status:
         d = self.request(P.PING)
-        ver, mounted, leds, msc, owner = d[:5]
+        ver, mounted, leds, mode, owner = d[:5]
         self.proto_ver = ver
         (kib,) = struct.unpack("<I", d[5:9])
-        return Status(ver, bool(mounted), leds, bool(msc), owner, kib, d[9:].decode(errors="replace"))
+        if ver >= 6:  # v6: msc_enabled → usb_mode、fw_ver の前に cdc_dtr
+            self.cdc_dtr = bool(d[9])
+            fw = d[10:]
+        else:
+            mode, fw = (P.USB_KM_MSC if mode else P.USB_KM), d[9:]
+        return Status(ver, bool(mounted), leds, mode != P.USB_KM, owner, kib, fw.decode(errors="replace"),
+                      mode, self.cdc_dtr if ver >= 6 else False)
 
     def msc_enable(self, enable: bool) -> None:
-        self.request(P.MSC_ENABLE, bytes([1 if enable else 0]))
+        self.set_usb_mode(P.USB_KM_MSC if enable else P.USB_KM)
+
+    def set_usb_mode(self, mode: int) -> None:
+        """USB 構成を変える（P.USB_KM / USB_KM_MSC / USB_KM_MSC_CDC）。変われば ESP32 が再起動して USB を再列挙する。
+        CDC 付き（2）は v6 以降。"""
+        self.request(P.MSC_ENABLE, bytes([mode]))
+
+    # --- CDC（v6 以降、USB 構成が CDC 付きのとき） ------------------------
+    def cdc_write(self, data: bytes, timeout: float = 5.0) -> None:
+        """リモートの CDC へ送る。ESP32 の送信バッファが一杯（BUSY）なら空くまで待って送り直す。
+        リモートでポートが開かれていなければ DeviceError（status=P.ST_NOT_OPEN）。
+        順序を保つため 1 フレームずつ応答を待って送る。"""
+        for off in range(0, len(data), CDC_CHUNK):
+            chunk = data[off:off + CDC_CHUNK]
+            end = time.monotonic() + timeout
+            while True:
+                try:
+                    self.request(P.CDC_WRITE, chunk)
+                    break
+                except DeviceError as ex:
+                    if ex.status != P.ST_BUSY or time.monotonic() > end:
+                        raise
+                    time.sleep(0.005)
 
     def media(self, remote: bool) -> None:
         self.request(P.MEDIA, bytes([1 if remote else 0]))

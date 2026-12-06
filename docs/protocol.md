@@ -1,4 +1,4 @@
-# remkm プロトコル v5
+# remkm プロトコル v6
 
 ローカル PC ⇔ ESP32-S3 の通信仕様。言語非依存。経路は UART0（CH343 経由）と BLE の 2 つで、
 どちらも同じフレーム（下記）のバイト列を流す。
@@ -32,7 +32,7 @@
 - UART から有効なフレームを受けてから 3000 ms の間は、BLE からの要求を受け付けない
   （入力系は捨て、応答のある要求には `BUSY`）。`PING` と `BLE_STATUS` はいつでも受け付ける
 - 入力を受け付ける経路（active link）は、最後に操作系のフレームを受けた経路。経路が変わるときは全解放する
-- RESP は要求の来た経路へ返す。EVENT_* は両方へ送る。LOG は UART へはすべて、BLE へは警告（W）とエラー（E）だけ送る
+- RESP は要求の来た経路へ返す。EVENT_*（EVENT_CDC を含む）は両方へ送る。LOG は UART へはすべて、BLE へは警告（W）とエラー（E）だけ送る
 
 ## フレーミング
 
@@ -59,7 +59,7 @@ body = type:u8  seq:u8  payload[0..1024]  crc16:u16le
 | 0x07 | SYSTEM | usage1:u8, usage2:u8（HID Generic Desktop の System Control。0xA0..0xB7 のみ有効: 0xA9 マイクミュート, 0xB5 表示切替。0=なし） | なし |
 | 0x08 | FOCUS | target:u8（0=ローカル操作中, 1=リモート操作中, 2=なし。基板の LED 表示用。手元アプリは 1 秒ごとに送る） | なし |
 | 0x06 | CONSUMER | usage1:u16, usage2:u16（HID Consumer Page 0x0C。0=なし。押下中の状態を送る） | なし |
-| 0x10 | MSC_ENABLE | enable:u8（0/1）。NVS に保存し USB を再列挙する | RESP |
+| 0x10 | MSC_ENABLE | mode:u8（USB 構成。0=KM のみ, 1=KM+ストレージ, 2=KM+ストレージ+CDC。2 は v6 以降）。NVS に保存し、変わるときは再起動して USB を再列挙する | RESP |
 | 0x11 | MEDIA | owner:u8（0=local: リモートには「メディアなし」、1=remote: リモートに提示） | RESP |
 | 0x20 | FS_LIST | start:u16（省略時 0。何番目のエントリから返すか。ルートのみ） | RESP + entries |
 | 0x21 | FS_READ | offset:u32, maxlen:u16, name:utf8 | RESP + data |
@@ -72,10 +72,15 @@ body = type:u8  seq:u8  payload[0..1024]  crc16:u16le
 | 0x30 | BLE_PAIR | [host_addr:u8[6]]（表記順。渡すとこの識別アドレス以外とのペアリングは取り消す）。**UART からのみ** | RESP + passkey:u32, window_s:u8 |
 | 0x31 | BLE_UNPAIR | なし。ボンドを消して BLE を切断する。**UART からのみ** | RESP |
 | 0x32 | BLE_STATUS | なし | RESP + ble_status |
+| 0x40 | CDC_WRITE | data（最大 1024）。リモートの CDC へそのまま送る（v6） | RESP |
 
 FS_* は media owner = local のときのみ受け付ける（remote 中は `BUSY`）。
 起動直後の media owner は local（fw 0.9.0 から。それより前は remote）。リモートに見せるにはホストが MEDIA remote を送る。
 BLE_PAIR / BLE_UNPAIR を BLE から送ると `DENIED`。
+
+CDC_WRITE は、全部を CDC の送信バッファ（4 KiB）に入れられたら `OK`、入らなければ何も入れずに `BUSY`（ホストは少し待って
+同じ data を送り直す）。リモートでポートが開かれていない（DTR=0）ときは捨てて `NOT_OPEN`、USB 構成が CDC 付きでなければ `DISABLED`。
+順序を保つため、ホストは CDC_WRITE を 1 つずつ応答を待って送る（`BUSY` の再送で順序が入れ替わらないように）。
 
 ## デバイス → ホスト
 
@@ -86,6 +91,8 @@ BLE_PAIR / BLE_UNPAIR を BLE から送ると `DENIED`。
 | 0x82 | LOG | utf8 text |
 | 0x83 | EVENT_USB | mounted:u8, suspended:u8 |
 | 0x84 | EVENT_MEDIA | owner:u8（0=local, 1=remote）。リモート側の「取り出し」（SCSI START STOP UNIT, LoEj=1）で local に変わった時なども通知（fw 0.9.1 以降。それより前は取り出しを無視していた） |
+| 0x85 | EVENT_CDC | data（最大 1024）。リモートが CDC に書いたバイト列（v6） |
+| 0x86 | EVENT_CDC_STATE | dtr:u8（1=リモートでポートが開かれている）。変化したときに送る（v6） |
 
 ### status コード
 
@@ -99,12 +106,17 @@ BLE_PAIR / BLE_UNPAIR を BLE から送ると `DENIED`。
 | 5 | NO_SPACE |
 | 6 | DISABLED（MSC 無効） |
 | 7 | DENIED（この経路からは不可。BLE_PAIR / BLE_UNPAIR を BLE から送った等） |
+| 8 | NOT_OPEN（リモートで CDC のポートが開かれていない。v6） |
 
 ### PING 応答 data
 
 ```
-proto_ver:u8  usb_mounted:u8  leds:u8  msc_enabled:u8  media_owner:u8  disk_kib:u32  fw_ver:utf8...
+v6:    proto_ver:u8  usb_mounted:u8  leds:u8  usb_mode:u8  media_owner:u8  disk_kib:u32  cdc_dtr:u8  fw_ver:utf8...
+v5 まで: proto_ver:u8  usb_mounted:u8  leds:u8  msc_enabled:u8  media_owner:u8  disk_kib:u32  fw_ver:utf8...
 ```
+
+- `usb_mode`: MSC_ENABLE の値（0/1/2）。v5 までの `msc_enabled`（0/1）と同じ位置で、0 以外ならストレージ有効
+- `cdc_dtr`: リモートで CDC のポートが開かれている（USB 構成が CDC 付きでなければ 0）。ホストは `proto_ver` で読み分ける
 
 ### FS_LIST 応答 data
 
@@ -116,7 +128,8 @@ more:u8  { size:u32  mtime:u32  name_len:u8  name:utf8 }...
 - `mtime`（FS_UTIME も同じ）: FAT の日時（タイムゾーンを持たないローカル時刻）を UTC とみなした epoch 秒。
   2 秒単位。ホストは自分のタイムゾーンで実時刻と変換する（リモート PC も同じタイムゾーンである前提）
 - v1 との違い: FS_LIST の `more` と `mtime`、FS_UTIME を追加（v2）、FS_WRITE_Z / FS_READ_Z を追加（v3）、FOCUS を追加（v4）、
-  BLE 経路と BLE_PAIR / BLE_UNPAIR / BLE_STATUS、status DENIED を追加（v5）
+  BLE 経路と BLE_PAIR / BLE_UNPAIR / BLE_STATUS、status DENIED を追加（v5）、
+  CDC（MSC_ENABLE の 2、CDC_WRITE / EVENT_CDC / EVENT_CDC_STATE、status NOT_OPEN、PING の usb_mode / cdc_dtr）を追加（v6）
 
 ### BLE_STATUS 応答 data
 
@@ -169,5 +182,12 @@ flags:u8  n:u16  data...
 |---|---|---|
 | KM のみ | 303A:4A10 | HID キーボード（Boot）/ HID 相対マウス（Report ID 1）+ Consumer Control（Report ID 2）+ System Control（Report ID 3）/ HID 絶対ポインタ |
 | KM + ストレージ | 303A:4A11 | 上記 + MSC（PSRAM RAM ディスク） |
+| KM + ストレージ + CDC | 303A:4A12 | HID 1 つ（下記）+ MSC + CDC-ACM（IAD 付き。デバイスクラス 0xEF/0x02/0x01） |
 
-PID は試作用の仮値（Espressif VID のテスト用途）。
+PID は試作用の仮値（Espressif VID のテスト用途）。Windows はデバイス構成を VID/PID ごとに覚えるので、構成を変えるときは PID も変える。
+
+ESP32-S3 の USB は IN エンドポイントが EP0 を含めて 5 個までなので、4A12 では HID を 1 つのインターフェース
+（Boot キーボードのサブクラス）にまとめ、レポートを Report ID で分ける: 1 相対マウス、2 Consumer Control、3 System Control、
+4 絶対ポインタ（アプリケーションコレクションは Pointer）、5 キーボード。ホストがブートプロトコル（SET_PROTOCOL 0）にしたときは
+Report ID なしのキーボード（8 バイト）だけを送り、ほかのレポートは捨てる。
+インターフェース番号は HID 0、MSC 1、CDC 2（制御）・3（データ）。
