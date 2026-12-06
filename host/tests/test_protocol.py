@@ -36,3 +36,20 @@ def test_reader_resync_after_garbage():
     f = P.encode_frame(1, 7, pl)
     got = r.feed(b"garbage\x00ESP-ROM\r\n" + f[:100]) + r.feed(f[100:] + P.encode_frame(0x80, 8, b"\x00"))
     assert got == [(1, 7, pl), (0x80, 8, b"\x00")]
+
+
+def test_constants_match_firmware():
+    """proto.h の enum・版と protocol.py の定数が一致する（プロトコルは 3 か所を同時に更新する決まり）。"""
+    import pathlib
+    import re
+    h = (pathlib.Path(__file__).resolve().parents[2] / "firmware/main/proto.h").read_text()
+    assert int(re.search(r"#define PROTO_VERSION (\d+)", h).group(1)) == P.PROTO_VERSION
+    types = {k: int(v, 16) for k, v in re.findall(r"\bT_(\w+) = (0x[0-9A-Fa-f]+)", h)}
+    status = {k: int(v) for k, v in re.findall(r"\bST_(\w+) = (\d+)", h)}
+    assert types and status
+    for name, val in types.items():
+        assert getattr(P, name, None) == val, f"T_{name}"
+    py_types = {k: v for k, v in vars(P).items() if re.fullmatch(r"[A-Z][A-Z0-9_]+", k) and isinstance(v, int)
+                and 0x01 <= v <= 0xFF and k not in ("MAX_PAYLOAD", "PROTO_VERSION") and not k.startswith(("ST_", "USB_", "FOCUS_", "LINK_"))}
+    assert set(py_types) <= set(types), set(py_types) - set(types)
+    assert {v: k for k, v in status.items()} == P.STATUS_NAMES

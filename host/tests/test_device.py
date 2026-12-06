@@ -236,6 +236,47 @@ def test_ble_commands(dev):
     assert (b.mtu, b.conn_itvl_ms, b.address) == (517, 15.0, "44:1B:F6:D2:4F:CE")
 
 
+def test_callback_exception_keeps_rx_running(dev, capsys):
+    """on_event の例外で受信スレッドが止まらない（その後の要求にも応答が届く）。"""
+    def boom(ftype, payload):
+        raise RuntimeError("boom")
+
+    dev.on_event = boom
+    dev.ser.rx.put(P.encode_frame(P.EVENT_USB, 0, b"\x01\x00"))
+    assert dev.ping().proto_ver == FakeSerial.proto
+    assert dev.closed is None
+    assert "boom" in capsys.readouterr().err
+
+
+class BrokenSerial(FakeSerial):
+    """要求を受け取った後、応答せずに外れる。"""
+
+    def write(self, data):
+        self.rx.put(OSError("unplugged"))
+
+    def read(self, n=1):
+        d = super().read(n)
+        if isinstance(d, Exception):
+            raise d
+        return d
+
+
+def test_disconnect_fails_pending_and_notifies():
+    import time
+    t = BrokenSerial()
+    t.port = "x"
+    gone = []
+    d = D.Device(transport=t, on_disconnect=gone.append)
+    start = time.monotonic()
+    with pytest.raises(D.DeviceClosed):
+        d.request(P.PING, timeout=2.0)
+    assert time.monotonic() - start < 1.0  # タイムアウトまで待たない
+    assert d.closed == "unplugged" and gone == ["unplugged"]
+    with pytest.raises(D.DeviceClosed):
+        d.ping()
+    d.close()
+
+
 def test_transport_without_baud_probe():
     """BLE の経路にはボーレートがないので、旧ファームの速度を探らない。"""
     t = FakeSerial()

@@ -7,7 +7,9 @@ import glob
 import queue
 import struct
 import threading
+import sys
 import time
+import traceback
 import zlib
 from dataclasses import dataclass
 from typing import NamedTuple
@@ -65,6 +67,10 @@ class DeviceTimeout(DeviceError):
     pass
 
 
+class DeviceClosed(DeviceError):
+    """受信が止まった（シリアルが外れた・BLE が切れた）あとの要求。"""
+
+
 WINDOW = 4         # 応答を待たずに送る要求の数（ESP32 の UART 受信バッファ 8 KiB に収まる範囲）
 READ_CHUNK = 1023  # FS_READ 1 回の最大長（RESP の payload 1024 - status 1）
 ZBLOCK_MAX = 8192  # FS_*_Z 1 回の伸長後の最大長（ファームの ZFS_BLOCK_MAX）
@@ -112,7 +118,7 @@ class Device:
     transport を渡すとそれを使う（テスト用。Serial の read / write / in_waiting / close を持つもの）。"""
 
     def __init__(self, port: str | None = None, baud: int | None = None, on_log=None, on_event=None,
-                 transport=None):
+                 transport=None, on_disconnect=None):
         if transport is not None:
             ser = transport
             self.link = getattr(transport, "link", "uart")
@@ -141,6 +147,8 @@ class Device:
         self._reader = P.FrameReader()
         self.on_log = on_log
         self.on_event = on_event
+        self.on_disconnect = on_disconnect  # on_disconnect(理由) を受信スレッドから呼ぶ（close() では呼ばない）
+        self.closed: str | None = None      # 受信が止まった理由（止まっていなければ None）
         self.leds = 0
         self.cdc_dtr = False  # PING（v6）と EVENT_CDC_STATE で更新
         self.proto_ver: int | None = None
@@ -187,6 +195,8 @@ class Device:
         return seq
 
     def _submit(self, ftype: int, payload: bytes) -> tuple[int, queue.Queue]:
+        if self.closed:
+            raise DeviceClosed(f"デバイスとの通信が切れています: {self.closed}")
         seq = self._next_seq()
         q: queue.Queue = queue.Queue()
         self._resp[seq] = q
@@ -205,6 +215,8 @@ class Device:
             raise DeviceTimeout(f"応答タイムアウト (type=0x{ftype:02x})") from None
         finally:
             self._resp.pop(seq, None)
+        if data is None:  # 受信が止まった（_rx_loop が応答待ちを起こした）
+            raise DeviceClosed(f"デバイスとの通信が切れました: {self.closed} (type=0x{ftype:02x})")
         status = data[0] if data else 1
         if status != 0:
             raise DeviceError(f"status={P.STATUS_NAMES.get(status, status)} (type=0x{ftype:02x})", status)
@@ -264,31 +276,50 @@ class Device:
         return out
 
     def _rx_loop(self) -> None:
+        why = None
         while not self._stop:
             try:
                 # 1 バイト届くまで待ち、あとは届いている分だけ読む（read(4096) だと毎回 timeout まで待つ）
                 chunk = self.ser.read(1)
                 if chunk and self.ser.in_waiting:
                     chunk += self.ser.read(self.ser.in_waiting)
-            except (serial.SerialException, OSError):
+            except (serial.SerialException, OSError) as ex:
+                why = str(ex) or type(ex).__name__
                 break
             if not chunk:
                 continue
             for ftype, seq, payload in self._reader.feed(chunk):
-                if ftype == P.RESP:
-                    q = self._resp.get(seq)
-                    if q:
-                        q.put(payload)
-                elif ftype == P.LOG:
-                    if self.on_log:
-                        self.on_log(payload.decode(errors="replace"))
-                else:
-                    if ftype == P.EVENT_LED and payload:
-                        self.leds = payload[0]
-                    elif ftype == P.EVENT_CDC_STATE and payload:
-                        self.cdc_dtr = bool(payload[0])
-                    if self.on_event:
-                        self.on_event(ftype, payload)
+                try:
+                    self._dispatch(ftype, seq, payload)
+                except Exception:  # noqa: BLE001  コールバックの例外で受信を止めない
+                    print(f"remkm: イベント 0x{ftype:02x} の処理で例外", file=sys.stderr)
+                    traceback.print_exc()
+        if self._stop:
+            return
+        self.closed = why or "受信が止まった"
+        for q in list(self._resp.values()):  # 応答待ちをタイムアウトまで待たせない
+            q.put(None)
+        if self.on_disconnect:
+            try:
+                self.on_disconnect(self.closed)
+            except Exception:  # noqa: BLE001
+                traceback.print_exc()
+
+    def _dispatch(self, ftype: int, seq: int, payload: bytes) -> None:
+        if ftype == P.RESP:
+            q = self._resp.get(seq)
+            if q:
+                q.put(payload)
+        elif ftype == P.LOG:
+            if self.on_log:
+                self.on_log(payload.decode(errors="replace"))
+        else:
+            if ftype == P.EVENT_LED and payload:
+                self.leds = payload[0]
+            elif ftype == P.EVENT_CDC_STATE and payload:
+                self.cdc_dtr = bool(payload[0])
+            if self.on_event:
+                self.on_event(ftype, payload)
 
     # --- input -----------------------------------------------------------
     def kbd(self, mods: int, keys: list[int]) -> None:

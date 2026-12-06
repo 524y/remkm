@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import struct
 
+PROTO_VERSION = 6  # firmware/main/proto.h の PROTO_VERSION と同じ
+
 # host -> device
 KBD = 0x01
 MOUSE_REL = 0x02

@@ -19,7 +19,7 @@ static const char *TAG = "remkm";
 
 #define LINK_BAUD 4000000
 #define DISK_BYTES (4 * 1024 * 1024)
-#define FW_VERSION "0.10.1"
+#define FW_VERSION "0.10.2"
 
 static usb_mode_t s_usb_mode;
 
@@ -58,6 +58,19 @@ static void on_owner(media_owner_t owner)
 {
     uint8_t p = owner;
     link_send(T_EVENT_MEDIA, 0, &p, 1);
+}
+
+/* p[0..n) をファイル名として name（FS_NAME_MAX バイト）に写す。名前の途中に 0 があればそこまで。
+ * 長すぎれば false（切り詰めると別のファイルを指してしまうため） */
+#define FS_NAME_MAX 256
+static bool copy_name(char *name, const uint8_t *p, size_t n)
+{
+    const uint8_t *z = memchr(p, 0, n);
+    if (z) n = z - p;
+    if (n >= FS_NAME_MAX) return false;
+    memcpy(name, p, n);
+    name[n] = 0;
+    return true;
 }
 
 static void restart_task(void *arg)
@@ -159,10 +172,8 @@ static void handle(uint8_t type, uint8_t seq, const uint8_t *p, size_t len)
         if (len < 5) break;
         uint32_t mt;
         memcpy(&mt, p, 4);
-        char name[256];
-        size_t nl = len - 4 < sizeof(name) - 1 ? len - 4 : sizeof(name) - 1;
-        memcpy(name, &p[4], nl);
-        name[nl] = 0;
+        char name[FS_NAME_MAX];
+        if (!copy_name(name, &p[4], len - 4)) break;
         link_resp(seq, storage_utime(name, mt), NULL, 0);
         return;
     }
@@ -172,10 +183,8 @@ static void handle(uint8_t type, uint8_t seq, const uint8_t *p, size_t len)
         uint16_t maxlen;
         memcpy(&off, p, 4);
         memcpy(&maxlen, &p[4], 2);
-        char name[256];
-        size_t nl = len - 6 < sizeof(name) - 1 ? len - 6 : sizeof(name) - 1;
-        memcpy(name, &p[6], nl);
-        name[nl] = 0;
+        char name[FS_NAME_MAX];
+        if (!copy_name(name, &p[6], len - 6)) break;
         if (maxlen > sizeof(buf)) maxlen = sizeof(buf);
         st = storage_read(name, off, buf, maxlen, &out);
         link_resp(seq, st, buf, out);
@@ -186,12 +195,8 @@ static void handle(uint8_t type, uint8_t seq, const uint8_t *p, size_t len)
         uint32_t off;
         memcpy(&off, p, 4);
         const uint8_t *z = memchr(&p[4], 0, len - 4);
-        if (!z) break;
-        char name[256];
-        size_t nl = z - &p[4];
-        if (nl >= sizeof(name)) break;
-        memcpy(name, &p[4], nl);
-        name[nl] = 0;
+        char name[FS_NAME_MAX];
+        if (!z || !copy_name(name, &p[4], z - &p[4])) break;
         const uint8_t *data = z + 1;
         st = storage_write(name, off, data, len - (data - p));
         link_resp(seq, st, NULL, 0);
@@ -204,12 +209,8 @@ static void handle(uint8_t type, uint8_t seq, const uint8_t *p, size_t len)
         memcpy(&off, p, 4);
         memcpy(&rawlen, &p[4], 2);
         const uint8_t *z = memchr(&p[6], 0, len - 6);
-        if (!z) break;
-        char name[256];
-        size_t nl = z - &p[6];
-        if (nl >= sizeof(name)) break;
-        memcpy(name, &p[6], nl);
-        name[nl] = 0;
+        char name[FS_NAME_MAX];
+        if (!z || !copy_name(name, &p[6], z - &p[6])) break;
         st = zfs_write(name, off, rawlen, z + 1, len - (z + 1 - p));
         link_resp(seq, st, NULL, 0);
         return;
@@ -220,19 +221,15 @@ static void handle(uint8_t type, uint8_t seq, const uint8_t *p, size_t len)
         uint16_t rawlen;
         memcpy(&off, p, 4);
         memcpy(&rawlen, &p[4], 2);
-        char name[256];
-        size_t nl = len - 6 < sizeof(name) - 1 ? len - 6 : sizeof(name) - 1;
-        memcpy(name, &p[6], nl);
-        name[nl] = 0;
+        char name[FS_NAME_MAX];
+        if (!copy_name(name, &p[6], len - 6)) break;
         st = zfs_read(name, off, rawlen, buf, sizeof(buf), &out);
         link_resp(seq, st, buf, out);
         return;
     }
     case T_FS_DELETE: {
-        char name[256];
-        size_t nl = len < sizeof(name) - 1 ? len : sizeof(name) - 1;
-        memcpy(name, p, nl);
-        name[nl] = 0;
+        char name[FS_NAME_MAX];
+        if (!copy_name(name, p, len)) break;
         link_resp(seq, storage_delete(name), NULL, 0);
         return;
     }

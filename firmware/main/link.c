@@ -69,7 +69,10 @@ static void send_to(unsigned dst, bool droppable, uint8_t type, uint8_t seq, con
         uart_write_bytes(LINK_UART_NUM, s_tx_enc, n + 2);
     }
     if ((dst & DST_BLE) && ble_link_ready()) {
-        ble_link_send(s_tx_enc, n + 2, droppable);
+        /* UART が使われている間、BLE 側は操作できない（BUSY）ので、両方へ送るもの（イベント）は BLE の送信待ちを
+         * しない。待つと s_tx_lock を持ったままになり、CDC の中継や UART の応答まで BLE の速さに縛られる */
+        bool both = (dst & DST_UART) != 0;
+        ble_link_send(s_tx_enc, n + 2, droppable || (both && link_uart_active()));
     }
     xSemaphoreGive(s_tx_lock);
 }

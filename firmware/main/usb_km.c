@@ -313,6 +313,8 @@ void usb_km_system(uint8_t u1, uint8_t u2)
 
 void usb_km_release_all(void)
 {
+    /* link_rx・HID 送信タスク・USB のイベントから呼ばれる。s_cons / s_sys も usb_km_consumer / usb_km_system と
+     * 同じクリティカルセクションの中で読んで消す（外で書くと、押下の直後に消して解放を送らず押されたままになりうる） */
     taskENTER_CRITICAL(&s_mux);
     memset(s_kbd, 0, sizeof(s_kbd));
     s_btn = 0;
@@ -321,6 +323,10 @@ void usb_km_release_all(void)
     s_abs.buttons = 0;
     s_abs.wheel = s_abs.pan = 0;
     s_abs_dirty = true;
+    bool cons = s_cons[0] || s_cons[1];
+    bool sys = s_sys[0] || s_sys[1];
+    s_cons[0] = s_cons[1] = 0;
+    s_sys[0] = s_sys[1] = 0;
     taskEXIT_CRITICAL(&s_mux);
     if (s_kbd_q) {
         uint8_t zero[8] = {0};
@@ -330,11 +336,9 @@ void usb_km_release_all(void)
         xQueueReset(s_cons_q);
         xQueueReset(s_sys_q);
         xQueueSend(s_kbd_q, zero, 0);
-        if (s_cons[0] || s_cons[1]) xQueueSend(s_cons_q, czero, 0);
-        if (s_sys[0] || s_sys[1]) xQueueSend(s_sys_q, zero, 0);
+        if (cons) xQueueSend(s_cons_q, czero, 0);
+        if (sys) xQueueSend(s_sys_q, zero, 0);
     }
-    s_cons[0] = s_cons[1] = 0;
-    s_sys[0] = s_sys[1] = 0;
 }
 
 static int32_t take_clamped(int32_t *acc, int32_t lim)

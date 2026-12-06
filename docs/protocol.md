@@ -75,6 +75,7 @@ body = type:u8  seq:u8  payload[0..1024]  crc16:u16le
 | 0x40 | CDC_WRITE | data（最大 1024）。リモートの CDC へそのまま送る（v6） | RESP |
 
 FS_* は media owner = local のときのみ受け付ける（remote 中は `BUSY`）。
+name は 255 バイトまで。長いと `BAD_REQUEST`（fw 0.10.2 から。それより前は FS_READ / FS_READ_Z / FS_UTIME / FS_DELETE で切り詰めていた）。
 起動直後の media owner は local（fw 0.9.0 から。それより前は remote）。リモートに見せるにはホストが MEDIA remote を送る。
 BLE_PAIR / BLE_UNPAIR を BLE から送ると `DENIED`。
 

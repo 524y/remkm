@@ -596,6 +596,8 @@ class Agent:
                     if path in self.inputs:
                         print(f"input removed: {path}", flush=True)
                         self.forget(path)
+            if self.dev and self.dev.closed:  # 受信が止まった（外れた・切れた）。self.dev はこのスレッドで扱う
+                self.drop_device(self.dev.closed)
             self.keepalive()
             now = time.monotonic()
             if now >= next_scan:
