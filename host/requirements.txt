@@ -1,2 +1,4 @@
 pyserial>=3.5
 evdev>=1.7
+bleak>=3.1
+dbus-fast>=4.0  # ble.py が直接使う（bleak の依存でもある）

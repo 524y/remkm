@@ -83,6 +83,12 @@ class FakeSerial:
                 f.extend(b"\x00" * (off - len(f)))
             f[off:off + len(data)] = data
             return b"\x00"
+        if ftype == P.BLE_PAIR:
+            self.pair_req = p
+            return b"\x00" + struct.pack("<IB", 123456, 60)
+        if ftype == P.BLE_STATUS:
+            return (b"\x00" + bytes([P.LINK_BLE, P.LINK_UART, 1, 1, 1, 1, 0]) + struct.pack("<HH", 517, 12)
+                    + bytes([0, 0x44, 0x1B, 0xF6, 0xD2, 0x4F, 0xCE]))
         return b"\x02"
 
 
@@ -161,3 +167,39 @@ def test_gives_up_after_retries(dev):
     with pytest.raises(D.DeviceTimeout):
         dev.pipeline(P.FS_READ, [struct.pack("<IH", 0, 10) + b"f"], timeout=0.05, retries=2)
     assert dev._resp == {}
+
+
+def test_ble_commands(dev):
+    assert dev.ble_pair("14:5a:fc:2b:03:8c") == (123456, 60)
+    assert dev.ser.pair_req == bytes([0x14, 0x5A, 0xFC, 0x2B, 0x03, 0x8C])  # 表記順
+    dev.ble_pair()
+    assert dev.ser.pair_req == b""
+    b = dev.ble_status()
+    assert (b.req_link, b.active_link, b.uart_active, b.connected, b.secure, b.bonds, b.pair_left) == \
+        (P.LINK_BLE, P.LINK_UART, True, True, True, 1, 0)
+    assert (b.mtu, b.conn_itvl_ms, b.address) == (517, 15.0, "44:1B:F6:D2:4F:CE")
+
+
+def test_transport_without_baud_probe():
+    """BLE の経路にはボーレートがないので、旧ファームの速度を探らない。"""
+    t = FakeSerial()
+    t.port = "ble:44:1B:F6:D2:4F:CE"
+    t.link = "ble"
+    with D.Device(transport=t) as d:
+        assert d.link == "ble" and d.port_name == t.port
+        assert t.nframes == 0
+        assert d.ping().proto_ver == FakeSerial.proto
+
+
+def test_port_selection(monkeypatch):
+    assert D.is_ble_port("ble") and D.is_ble_port("ble:44:1B:F6:D2:4F:CE")
+    assert not D.is_ble_port("/dev/ttyACM0") and not D.is_ble_port(None)
+    monkeypatch.setattr(D.glob, "glob", lambda pat: ["/dev/serial/by-id/usb-1a86_x"])
+    assert D.default_port() == "/dev/serial/by-id/usb-1a86_x"  # UART 優先
+    from remkm import ble
+    monkeypatch.setattr(D.glob, "glob", lambda pat: [])
+    monkeypatch.setattr(ble, "find_paired", lambda: ["44:1B:F6:D2:4F:CE"])
+    assert D.default_port() == "ble:44:1B:F6:D2:4F:CE"
+    monkeypatch.setattr(ble, "find_paired", lambda: [])
+    with pytest.raises(RuntimeError):
+        D.default_port()

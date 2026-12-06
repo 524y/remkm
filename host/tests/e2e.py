@@ -3,11 +3,14 @@
 ESP32 が作る入力デバイスを EVIOCGRAB で独占して読み、送った操作と一致するか照合する。
 独占するのでデスクトップには入力されない（keyd 等に掴まれているデバイスはスキップ）。
 
-  sg input -c ".venv/bin/python host/tests/e2e.py"
+  sg input -c ".venv/bin/python host/tests/e2e.py"              # COM（UART）経由
+  sg input -c ".venv/bin/python host/tests/e2e.py --port ble"   # BLE 経由（remkm.cli pair 済みで）
 """
 
 from __future__ import annotations
 
+import argparse
+import glob
 import os
 import select
 import subprocess
@@ -23,7 +26,8 @@ from evdev import ecodes as e  # noqa: E402
 
 from remkm import keymap  # noqa: E402
 from remkm import sync  # noqa: E402
-from remkm.device import Device, DeviceError  # noqa: E402
+from remkm import protocol as P  # noqa: E402
+from remkm.device import CH343_ID_GLOB, Device, DeviceError  # noqa: E402
 
 VID = 0x303A
 results: list[tuple[str, bool, str]] = []
@@ -435,7 +439,47 @@ def test_agent_storage(dev: Device) -> None:
             dev.media(True)
 
 
+def test_link(dev: Device) -> None:
+    """経路の応答時間と、BLE 使用時の UART 優先。"""
+    print(f"[link: {dev.link}]")
+    rtts = []
+    for _ in range(20):
+        t0 = time.perf_counter()
+        dev.ping()
+        rtts.append((time.perf_counter() - t0) * 1000)
+    rtts.sort()
+    print(f"  ping rtt: median {rtts[len(rtts) // 2]:.1f} ms, max {rtts[-1]:.1f} ms")
+    if dev.link != "ble":
+        return
+    b = dev.ble_status()
+    print(f"  mtu={b.mtu} interval={b.conn_itvl_ms:g}ms")
+    check("ble: secure link", b.connected and b.secure and b.req_link == P.LINK_BLE)
+    try:
+        dev.ble_pair()
+        check("ble: BLE_PAIR は BLE から拒否", False)
+    except DeviceError as ex:
+        # DENIED（直前に UART が使われていれば UART 優先の BUSY が先に返る）
+        check("ble: BLE_PAIR は BLE から拒否", "DENIED" in str(ex) or "BUSY" in str(ex), str(ex))
+    if not glob.glob(CH343_ID_GLOB):
+        return
+    with Device() as uart:  # UART でフレームを送ると、その後 3 秒は BLE からの操作を受け付けない
+        uart.focus(P.FOCUS_NONE)
+        time.sleep(0.1)
+        try:
+            dev.release_all()
+            check("ble: UART 使用中は BUSY", False)
+        except DeviceError as ex:
+            check("ble: UART 使用中は BUSY", "BUSY" in str(ex), str(ex))
+        check("ble: PING は UART 使用中でも可", dev.ping().proto_ver >= 5)
+    time.sleep(3.2)
+    dev.release_all()
+    check("ble: UART が止まると BLE で操作できる", dev.ble_status().active_link == P.LINK_BLE)
+
+
 def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", help="シリアルポート / ble（省略時は COM 優先）")
+    args = ap.parse_args()
     inputs = find_inputs()
     print("inputs:", {k: v.path for k, v in inputs.items()})
     grabbed = {}
@@ -446,8 +490,9 @@ def main() -> int:
         except OSError:
             print(f"  ({role} {d.path} は他プロセスが使用中)")
     try:
-        with Device() as dev:
+        with Device(args.port) as dev:
             print("ping:", dev.ping())
+            test_link(dev)
             test_keyboard(dev, grabbed.get("keyboard"))
             test_consumer(dev, grabbed.get("consumer"))
             test_system(dev, grabbed.get("system"))

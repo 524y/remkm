@@ -25,12 +25,14 @@ static volatile int64_t s_host_seen = -HOST_TIMEOUT_US;
 static volatile bool s_mounted, s_suspended;
 static volatile int64_t s_activity = -ACTIVITY_US;
 static volatile int64_t s_error = -ERROR_US;
+static volatile int64_t s_pair_until;
 
 void status_led_focus(focus_t f) { s_focus = f; }
 void status_led_host_seen(void) { s_host_seen = esp_timer_get_time(); }
 void status_led_usb(bool mounted, bool suspended) { s_mounted = mounted; s_suspended = suspended; }
 void status_led_activity(void) { s_activity = esp_timer_get_time(); }
 void status_led_error(void) { s_error = esp_timer_get_time(); }
+void status_led_pairing(int64_t until_us) { s_pair_until = until_us; }
 
 typedef struct { uint8_t r, g, b; } rgb_t;
 
@@ -41,6 +43,7 @@ static const rgb_t C_WHITE = {AT_LEAST_1(B / 2), AT_LEAST_1(B / 2), AT_LEAST_1(B
 static const rgb_t C_RED = {B, 0, 0};
 static const rgb_t C_GREEN = {0, B, 0};
 static const rgb_t C_BLUE = {0, 0, B};
+static const rgb_t C_MAGENTA = {B, 0, B};
 static const rgb_t C_AMBER = {B, AT_LEAST_1(B * 2 / 5), 0};
 
 static uint8_t scale1(uint8_t v, int num, int den)
@@ -58,6 +61,7 @@ static rgb_t compute(int64_t now)
 {
     if (now < BOOT_US) return C_WHITE;
     if (now - s_error < ERROR_US) return C_RED;
+    if (now < s_pair_until) return (now / 250000) & 1 ? C_OFF : C_MAGENTA; /* 2 Hz */
 
     rgb_t c;
     if (!s_mounted) {

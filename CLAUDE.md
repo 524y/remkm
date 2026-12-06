@@ -9,10 +9,12 @@ ESP32-S3 を USB HID（キーボード/マウス/メディアキー）+ MSC に�
 
 - `firmware/` — ESP-IDF v6.1 + esp_tinyusb 3.x（C）
   - `main.c` コマンド処理 / `usb_km.c` USB ディスクリプタ・HID 送信（キュー方式）/ `storage.c` PSRAM RAM ディスク MSC
-  - `link.c` UART0 フレーム送受信・ESP_LOG を LOG フレームへ / `frame.c` COBS + CRC16
-- `host/remkm/` — Python（pyserial, evdev）
+  - `link.c` フレーム送受信と経路の調停（UART 優先）・ESP_LOG を LOG フレームへ / `frame.c` COBS + CRC16
+  - `ble_link.c` BLE（NimBLE GATT）経路・ペアリング（UART から BLE_PAIR を受けたときだけ）
+- `host/remkm/` — Python（pyserial, evdev, bleak）
   - `agent.py` 手元アプリ（入力の横取り・転送・ホットキー）/ `translate.py` evdev→HID 変換（I/O なしの純粋ロジック）
-  - `device.py` シリアル通信 / `protocol.py` フレーミング / `keymap.py` キー対応表 / `cli.py` 確認用 CLI
+  - `device.py` デバイス通信（UART / BLE を選ぶ）/ `ble.py` BLE 経路（bleak）とペアリング（BlueZ D-Bus）
+  - `protocol.py` フレーミング / `keymap.py` キー対応表 / `cli.py` 確認用 CLI
 - `host/tests/` — `test_*.py` は pytest 単体テスト、`e2e.py` は実機テスト
 
 ## コマンド
@@ -30,8 +32,9 @@ idf.py -p /dev/serial/by-id/usb-1a86_USB_Single_Serial_*-if00 -b 921600 flash
 # 単体テスト
 cd host && ../.venv/bin/python -m pytest -q tests/test_*.py
 
-# 実機 E2E（ネイティブ USB もこの PC に接続した状態で）
+# 実機 E2E（ネイティブ USB もこの PC に接続した状態で）。BLE は remkm.cli pair 済みで --port ble
 sg input -c ".venv/bin/python -I host/tests/e2e.py"
+sg input -c ".venv/bin/python -I host/tests/e2e.py --port ble"
 
 # 手元アプリ / CLI
 cd host && sg input -c "../.venv/bin/python -m remkm.agent"
@@ -50,6 +53,9 @@ cd host && ../.venv/bin/python -m remkm.cli ping
   独占できないデバイスにはキーを送らない（ユーザーの画面に入力されてしまうため）
 - evdev を後からまとめて読むとカーネルのバッファがあふれて取りこぼす。送信と並行して別スレッドで読む（e2e.py の `Collector`）
 - 変換ロジックは `translate.py` に置き、`test_translate.py` で単体テストする
+- BLE に関わる変更は E2E を UART と BLE の両方で回す
+- BLE のセキュリティ方針（変えるときはユーザーに確認）: ペアリングは UART 経由のみ・パスキーは UART で渡す・
+  ボンド 1 台・暗号化は BLE 任せ（フラッシュ暗号化はしない）。盗難時は手元 PC 側の unpair で失効させる
 
 ## ハードウェア・環境の落とし穴
 
@@ -68,3 +74,12 @@ cd host && ../.venv/bin/python -m remkm.cli ping
 - 圧縮転送（FS_*_Z）は ESP32-S3 ROM の miniz。`tdefl` はスタックを多く使うので link_rx のスタックは 16 KiB
   （6 KiB ではスタックオーバーフローで再起動した）。ROM の tdefl は遅いので、デバイス側の圧縮（pull）は 4 倍以上縮むときだけ
 - VID/PID 303A:4A10（KM のみ）/ 303A:4A11（KM+ストレージ）は試作用の仮値
+- `sdkconfig.defaults` を変えても、既存の `sdkconfig` にその項目があると反映されない（`sdkconfig` は git 管理外。消して作り直す）。
+  アプリ領域は `partitions.csv` で 3 MB（BLE スタック込みで約 680 KB になり、既定の 1 MB では余裕がないため）
+- BLE 接続直後に接続間隔・PHY・データ長の変更を同時に要求すると、この PC（Realtek 0bda:4852）との間で
+  監視タイムアウトで切れた。暗号化が済んでから接続間隔だけ要求している
+- bleak 3.1 の `max_write_without_response_size` は 20 のまま更新されないことがある（BlueZ 側は MTU 517）。
+  20 バイトずつ書くと 10 KiB/s まで落ちるので、BlueZ の MTU プロパティを直接読む（`ble._write_size`）
+- ペアリングは bleak の `pair()` を使わない（別の D-Bus 接続から呼ぶので、デスクトップのエージェントがダイアログを出す）。
+  `ble.pair` は自前のエージェントを登録した同じ接続から `Device1.Pair` を呼ぶ
+- BLE は接続間隔 15 ms で、往復約 30 ms・転送約 60 KiB/s が上限（ウィンドウを 8 にしても同じ）

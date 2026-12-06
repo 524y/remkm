@@ -12,6 +12,10 @@
   python -m remkm.cli focus local|remote|none [SEC]   # 基板 LED の表示確認（SEC 秒保持、既定 5）
   python -m remkm.cli log         # デバイスのログを表示し続ける
   python -m remkm.cli reset       # ESP32 をリセット（DTR パルス）
+  python -m remkm.cli pair        # BLE ペアリング（ESP32 を手元 PC に USB(COM) でつないだ状態で）
+  python -m remkm.cli unpair      # BLE のボンドを消す（手元 PC 側。COM がつながっていれば ESP32 側も）
+  python -m remkm.cli ble         # BLE の状態
+  python -m remkm.cli --port ble ping   # BLE 経由で操作（--port 省略時は COM 優先、なければ BLE）
 """
 
 from __future__ import annotations
@@ -28,7 +32,7 @@ from . import sync
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="remkm")
-    ap.add_argument("--port")
+    ap.add_argument("--port", help="シリアルポート / ble / ble:AA:BB:CC:DD:EE:FF（省略時は COM 優先、なければ BLE）")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("ping")
     p = sub.add_parser("type"); p.add_argument("text")
@@ -50,12 +54,20 @@ def main(argv=None) -> int:
     p = sub.add_parser("msc"); p.add_argument("state", choices=["on", "off"])
     sub.add_parser("log")
     sub.add_parser("reset")
+    sub.add_parser("pair", help="BLE ペアリング（COM 経由でパスキーを受け取り自動入力）")
+    sub.add_parser("unpair", help="BLE のボンドを消す")
+    sub.add_parser("ble", help="BLE の状態")
     a = ap.parse_args(argv)
 
     if a.cmd == "reset":
         from .device import reset_device
         reset_device(a.port)
         return 0
+
+    if a.cmd == "pair":
+        return cmd_pair(a.port)
+    if a.cmd == "unpair":
+        return cmd_unpair(a.port)
 
     owner_name = {0: "local", 1: "remote"}
     with Device(a.port, on_log=lambda s: print(f"[dev] {s}", file=sys.stderr)) as dev:
@@ -118,6 +130,13 @@ def main(argv=None) -> int:
                 pass
         elif a.cmd == "msc":
             dev.msc_enable(a.state == "on")
+        elif a.cmd == "ble":
+            from . import protocol as P
+            b = dev.ble_status()
+            print(f"via={P.LINK_NAMES.get(b.req_link)} active={P.LINK_NAMES.get(b.active_link)} "
+                  f"uart_active={b.uart_active} address={b.address}")
+            print(f"connected={b.connected} secure={b.secure} bonds={b.bonds} pairing_left={b.pair_left}s"
+                  + (f" mtu={b.mtu} interval={b.conn_itvl_ms:g}ms" if b.connected else ""))
         elif a.cmd == "log":
             try:
                 while True:
@@ -125,6 +144,39 @@ def main(argv=None) -> int:
             except KeyboardInterrupt:
                 pass
         time.sleep(0.05)  # 入力系フレームの送信完了待ち
+    return 0
+
+
+def cmd_pair(port: str | None) -> int:
+    from . import ble
+    from .device import find_port, is_ble_port
+    if is_ble_port(port):
+        print("pair は COM（有線）経由でだけ行えます", file=sys.stderr)
+        return 1
+    host = ble.adapter_address()
+    with Device(port or find_port()) as dev:
+        addr = dev.ble_status().address
+        passkey, window = dev.ble_pair(host)
+    print(f"ESP32 {addr} がペアリング受付中（{window} 秒）。手元 PC {host} からパスキーで接続します…", file=sys.stderr)
+    ble.pair(addr, passkey)
+    print(f"ペアリングしました: {addr}", file=sys.stderr)
+    return 0
+
+
+def cmd_unpair(port: str | None) -> int:
+    from . import ble
+    from .device import CH343_ID_GLOB, is_ble_port
+    import glob
+    for addr in ble.find_paired():
+        ble.remove(addr)
+        print(f"手元 PC のボンドを削除: {addr}", file=sys.stderr)
+    if not is_ble_port(port) and (port or glob.glob(CH343_ID_GLOB)):
+        with Device(port) as dev:
+            dev.ble_unpair()
+        print("ESP32 のボンドを削除", file=sys.stderr)
+    else:
+        print("COM が見つからないので ESP32 側のボンドはそのまま（盗難時はこれで十分。手元 PC は再接続しない）",
+              file=sys.stderr)
     return 0
 
 

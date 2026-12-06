@@ -1,4 +1,4 @@
-"""ESP32-S3 remkm デバイスとのシリアル通信。"""
+"""ESP32-S3 remkm デバイスとの通信（UART / BLE）。"""
 
 from __future__ import annotations
 
@@ -26,6 +26,33 @@ def find_port() -> str:
     if not ports:
         raise RuntimeError("CH343 のシリアルポートが見つかりません（/dev/serial/by-id/usb-1a86_*）")
     return ports[0]
+
+
+def is_ble_port(port: str | None) -> bool:
+    return bool(port) and (port == "ble" or port.startswith("ble:"))
+
+
+def default_port() -> str:
+    """UART（CH343）があればそれを、なければペアリング済みの BLE を使う（UART 優先）。"""
+    ports = sorted(glob.glob(CH343_ID_GLOB))
+    if ports:
+        return ports[0]
+    from . import ble
+    paired = ble.find_paired()
+    if paired:
+        return f"ble:{paired[0]}"
+    raise RuntimeError("CH343 のシリアルポートも、ペアリング済みの BLE の remkm も見つかりません")
+
+
+def open_ble(port: str):
+    from . import ble
+    addr = port[4:] if port.startswith("ble:") else ""
+    if not addr:
+        paired = ble.find_paired()
+        if not paired:
+            raise RuntimeError("ペアリング済みの remkm がありません（remkm.cli pair を有線で実行）")
+        addr = paired[0]
+    return ble.BleTransport(addr)
 
 
 class DeviceError(Exception):
@@ -60,19 +87,48 @@ class FsEntry(NamedTuple):
     mtime: int | None  # FAT 日時（ローカル時刻を UTC とみなした epoch 秒）。v1 ファームでは None
 
 
+@dataclass
+class BleStatus:
+    req_link: int      # この要求が届いた経路（P.LINK_UART / P.LINK_BLE）
+    active_link: int   # 入力を受け付けている経路
+    uart_active: bool  # UART が直近に使われている（BLE からの操作は BUSY）
+    connected: bool
+    secure: bool
+    bonds: int
+    pair_left: int     # ペアリング受付の残り秒数
+    mtu: int
+    conn_itvl_ms: float
+    address: str
+
+
 class Device:
-    def __init__(self, port: str | None = None, baud: int | None = None, on_log=None, on_event=None):
-        self.port_name = port or find_port()
-        ser = serial.Serial()
-        ser.port = self.port_name
-        ser.baudrate = baud or DEFAULT_BAUD
-        ser.timeout = 0.05
-        # 自動リセット回路（EN = RTS & !DTR, IO0 = DTR & !RTS）を動かさないため、
-        # カーネルが open 時に設定する DTR=1, RTS=1 のまま変更しない。
-        # 片方だけ先に下げると一瞬 EN/IO0 が L になりリセットされる。
-        ser.dtr = True
-        ser.rts = True
-        ser.open()
+    """port: シリアルポート、"ble"（ペアリング済みの機器）、"ble:AA:BB:CC:DD:EE:FF"。
+    省略時は UART（CH343）があれば UART、なければペアリング済みの BLE。
+    transport を渡すとそれを使う（テスト用。Serial の read / write / in_waiting / close を持つもの）。"""
+
+    def __init__(self, port: str | None = None, baud: int | None = None, on_log=None, on_event=None,
+                 transport=None):
+        if transport is not None:
+            ser = transport
+            self.link = getattr(transport, "link", "uart")
+        else:
+            port = port or default_port()
+            if is_ble_port(port):
+                ser = open_ble(port)
+                self.link = "ble"
+            else:
+                ser = serial.Serial()
+                ser.port = port
+                ser.baudrate = baud or DEFAULT_BAUD
+                ser.timeout = 0.05
+                # 自動リセット回路（EN = RTS & !DTR, IO0 = DTR & !RTS）を動かさないため、
+                # カーネルが open 時に設定する DTR=1, RTS=1 のまま変更しない。
+                # 片方だけ先に下げると一瞬 EN/IO0 が L になりリセットされる。
+                ser.dtr = True
+                ser.rts = True
+                ser.open()
+                self.link = "uart"
+        self.port_name = ser.port
         self.ser = ser
         self._seq = 0
         self._lock = threading.Lock()
@@ -85,7 +141,7 @@ class Device:
         self._stop = False
         self._thread = threading.Thread(target=self._rx_loop, daemon=True)
         self._thread.start()
-        if baud is None:
+        if baud is None and self.link == "uart":
             self._probe_baud()
 
     def _probe_baud(self) -> None:
@@ -267,6 +323,27 @@ class Device:
 
     def media(self, remote: bool) -> None:
         self.request(P.MEDIA, bytes([1 if remote else 0]))
+
+    # --- BLE（v5 以降） --------------------------------------------------
+    def ble_pair(self, host_addr: str | None = None) -> tuple[int, int]:
+        """ESP32 のボンドを消してペアリングを受け付けさせる（UART からのみ）。(パスキー, 受付秒数) を返す。
+        host_addr を渡すと、それ以外の相手とのペアリングは ESP32 が取り消す。"""
+        from .ble import addr_bytes
+        d = self.request(P.BLE_PAIR, addr_bytes(host_addr) if host_addr else b"")
+        passkey, window = struct.unpack("<IB", d[:5])
+        return passkey, window
+
+    def ble_unpair(self) -> None:
+        """ESP32 のボンドを消して BLE を切断する（UART からのみ）。"""
+        self.request(P.BLE_UNPAIR)
+
+    def ble_status(self) -> BleStatus:
+        d = self.request(P.BLE_STATUS)
+        req, active, uart_active, conn, secure, bonds, left = d[:7]
+        mtu, itvl = struct.unpack("<HH", d[7:11])
+        addr = ":".join(f"{b:02X}" for b in d[12:18])
+        return BleStatus(req, active, bool(uart_active), bool(conn), bool(secure), bonds, left, mtu,
+                         itvl * 1.25, addr)
 
     # --- files (media owner = local のときのみ) -------------------------
     def fs_list(self) -> list[FsEntry]:

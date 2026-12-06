@@ -1,4 +1,4 @@
-"""remkm シリアルプロトコル v4（docs/protocol.md）のエンコード・デコード。"""
+"""remkm シリアルプロトコル v5（docs/protocol.md）のエンコード・デコード。"""
 
 from __future__ import annotations
 
@@ -23,6 +23,9 @@ FS_FORMAT = 0x24
 FS_UTIME = 0x25
 FS_WRITE_Z = 0x26
 FS_READ_Z = 0x27
+BLE_PAIR = 0x30
+BLE_UNPAIR = 0x31
+BLE_STATUS = 0x32
 
 # device -> host
 RESP = 0x80
@@ -32,8 +35,10 @@ EVENT_USB = 0x83
 EVENT_MEDIA = 0x84
 
 FOCUS_LOCAL, FOCUS_REMOTE, FOCUS_NONE = 0, 1, 2
+LINK_UART, LINK_BLE = 0, 1
+LINK_NAMES = {LINK_UART: "uart", LINK_BLE: "ble"}
 
-STATUS_NAMES = {0: "OK", 1: "ERR", 2: "BAD_REQUEST", 3: "BUSY", 4: "NOT_FOUND", 5: "NO_SPACE", 6: "DISABLED"}
+STATUS_NAMES = {0: "OK", 1: "ERR", 2: "BAD_REQUEST", 3: "BUSY", 4: "NOT_FOUND", 5: "NO_SPACE", 6: "DISABLED", 7: "DENIED"}
 
 MAX_PAYLOAD = 1024
 

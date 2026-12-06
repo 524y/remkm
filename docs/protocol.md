@@ -1,8 +1,9 @@
-# remkm シリアルプロトコル v4
+# remkm プロトコル v5
 
-ローカル PC ⇔ ESP32-S3（UART0 / CH343 経由）の通信仕様。言語非依存。
+ローカル PC ⇔ ESP32-S3 の通信仕様。言語非依存。経路は UART0（CH343 経由）と BLE の 2 つで、
+どちらも同じフレーム（下記）のバイト列を流す。
 
-## 物理層
+## 物理層（UART）
 
 - UART 8N1、既定 **4,000,000 bps**（fw 0.4.0 以前は 2,000,000 bps）、フロー制御なし
 - ホストは応答を待たずに複数の要求を送ってよい（パイプライン）。デバイスは受信順に処理して応答する。
@@ -10,6 +11,28 @@
 - ホストは **DTR=1, RTS=1 のまま変更しない**こと（Linux の open 時の状態）。自動リセット回路は
   EN = RTS∧¬DTR、IO0 = DTR∧¬RTS なので、片方だけ変えるとリセット／ダウンロードモードに入る
 - 起動直後に ROM / ブートローダのテキストが流れるが、フレーミングと CRC で捨てられる
+
+## 物理層（BLE）
+
+- ESP32 は BLE ペリフェラル（名前 `remkm`、公開アドレス）。同時接続は 1 つ
+- GATT サービス `0ad3108a-1c48-4d1c-bb75-660dfb67a240`
+  - RX `…a241`（ホスト → デバイス）: Write Without Response。フレームのバイト列を ATT MTU − 3 バイトずつ書く
+  - TX `…a242`（デバイス → ホスト）: Notify。同じく分割されて届く。受信側は 0x00 区切りで組み立て直す
+- 読み書きは **暗号化・認証（MITM 保護）・ボンド済み** のリンクでだけ受け付ける（LE Secure Connections）。
+  ESP32 はボンド済みの相手が接続すると Security Request を送る。ホストは接続後に TX を読むと暗号化が完了する
+- **ペアリング**: UART から `BLE_PAIR` を受けた後の 60 秒だけ受け付ける。ESP32 の IO 能力は DisplayOnly で、
+  ホスト（KeyboardDisplay）が `BLE_PAIR` の応答で受け取ったパスキーを入力する（パスキー入力方式）。
+  パスキーを使わない方式（Just Works 等）で結ばれたリンクは切断する。受付外は、ボンド済みでない相手との接続をすぐ切る
+- ボンドは 1 台だけ（`BLE_PAIR` で既存のボンドを消す）
+- 接続後、ESP32 は接続間隔 7.5〜15 ms・監視タイムアウト 2 s を要求する
+- ホストは未応答の要求を最大 4 フレームにする（UART と同じ。ESP32 の受信バッファは 8 KiB）
+
+## 経路の調停（UART 優先）
+
+- UART から有効なフレームを受けてから 3000 ms の間は、BLE からの要求を受け付けない
+  （入力系は捨て、応答のある要求には `BUSY`）。`PING` と `BLE_STATUS` はいつでも受け付ける
+- 入力を受け付ける経路（active link）は、最後に操作系のフレームを受けた経路。経路が変わるときは全解放する
+- RESP は要求の来た経路へ返す。EVENT_* は両方へ送る。LOG は UART へはすべて、BLE へは警告（W）とエラー（E）だけ送る
 
 ## フレーミング
 
@@ -46,8 +69,12 @@ body = type:u8  seq:u8  payload[0..1024]  crc16:u16le
 | 0x25 | FS_UTIME | mtime:u32, name:utf8（FAT の更新日時を設定。mtime は下記の FAT 日時） | RESP |
 | 0x26 | FS_WRITE_Z | offset:u32, rawlen:u16, name:utf8 の後に 0x00、zdata（raw deflate。伸長後 rawlen バイト、最大 8192）。offset=0 で新規作成・切り詰め | RESP |
 | 0x27 | FS_READ_Z | offset:u32, rawlen:u16（最大 8192）, name:utf8 | RESP + zread |
+| 0x30 | BLE_PAIR | [host_addr:u8[6]]（表記順。渡すとこの識別アドレス以外とのペアリングは取り消す）。**UART からのみ** | RESP + passkey:u32, window_s:u8 |
+| 0x31 | BLE_UNPAIR | なし。ボンドを消して BLE を切断する。**UART からのみ** | RESP |
+| 0x32 | BLE_STATUS | なし | RESP + ble_status |
 
 FS_* は media owner = local のときのみ受け付ける（remote 中は `BUSY`）。
+BLE_PAIR / BLE_UNPAIR を BLE から送ると `DENIED`。
 
 ## デバイス → ホスト
 
@@ -70,6 +97,7 @@ FS_* は media owner = local のときのみ受け付ける（remote 中は `BUS
 | 4 | NOT_FOUND |
 | 5 | NO_SPACE |
 | 6 | DISABLED（MSC 無効） |
+| 7 | DENIED（この経路からは不可。BLE_PAIR / BLE_UNPAIR を BLE から送った等） |
 
 ### PING 応答 data
 
@@ -86,7 +114,20 @@ more:u8  { size:u32  mtime:u32  name_len:u8  name:utf8 }...
 - 応答に入りきらないときは `more=1`。ホストは `start` を受け取った件数だけ進めて再要求する
 - `mtime`（FS_UTIME も同じ）: FAT の日時（タイムゾーンを持たないローカル時刻）を UTC とみなした epoch 秒。
   2 秒単位。ホストは自分のタイムゾーンで実時刻と変換する（リモート PC も同じタイムゾーンである前提）
-- v1 との違い: FS_LIST の `more` と `mtime`、FS_UTIME を追加（v2）、FS_WRITE_Z / FS_READ_Z を追加（v3）、FOCUS を追加（v4）
+- v1 との違い: FS_LIST の `more` と `mtime`、FS_UTIME を追加（v2）、FS_WRITE_Z / FS_READ_Z を追加（v3）、FOCUS を追加（v4）、
+  BLE 経路と BLE_PAIR / BLE_UNPAIR / BLE_STATUS、status DENIED を追加（v5）
+
+### BLE_STATUS 応答 data
+
+```
+req_link:u8  active_link:u8  uart_active:u8  connected:u8  secure:u8  bonds:u8  pair_left_s:u8
+mtu:u16  conn_itvl:u16  addr_type:u8  addr:u8[6]
+```
+
+- `req_link` / `active_link`: 0=UART, 1=BLE。`req_link` はこの要求が届いた経路
+- `uart_active`: UART 優先の期間中（BLE からの操作は BUSY）
+- `secure`: 暗号化・認証・ボンド済み。`conn_itvl` は 1.25 ms 単位（未接続なら mtu, conn_itvl は 0）
+- `addr`: ESP32 の BLE アドレス（表記順）
 
 ### FS_READ_Z 応答 data
 
@@ -103,7 +144,7 @@ flags:u8  n:u16  data...
 
 - **キープアライブ**: デバイスは最後の有効フレームから 1000 ms 経過すると RELEASE_ALL 相当を実行する。
   ホストはキーやボタンを押している間、200 ms ごとに最新状態（KBD/MOUSE）か PING を送ること。
-- 接続断・USB 再列挙時も全解放する。
+- 接続断・USB 再列挙時も全解放する。BLE で操作中に BLE が切れたときも全解放する。
 
 ## 状態 LED
 
@@ -113,6 +154,7 @@ flags:u8  n:u16  data...
 |---|---|
 | 白（起動直後 0.3 秒） | 起動した |
 | 赤が一瞬 | リンクの受信エラー（CRC 不一致・COBS 異常・長すぎるフレーム） |
+| 紫の点滅 | BLE のペアリング受付中 |
 | 赤 | リモート PC と USB が未接続（未構成） |
 | 黄 | 手元アプリなし（FOCUS=2 か、3 秒間フレームが来ない） |
 | 青 / 緑 | リモートを操作中 / ローカルを操作中（FOCUS） |

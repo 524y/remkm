@@ -1,33 +1,59 @@
-/* UART0（CH343 経由でローカル PC）とのフレーム通信。docs/protocol.md 参照 */
+/* ローカル PC とのフレーム通信（UART0 / BLE）と経路の調停。docs/protocol.md 参照 */
 #include "link.h"
 
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include "ble_link.h"
 #include "driver/uart.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "frame.h"
 #include "proto.h"
 #include "status_led.h"
+#include "usb_km.h"
 
-#define LINK_UART UART_NUM_0
+#define LINK_UART_NUM UART_NUM_0
 
 static const char *TAG = "link";
+
+#define UART_PRIORITY_US (3000 * 1000) /* 手元アプリは 1 秒ごとに FOCUS を送る */
+
 static SemaphoreHandle_t s_tx_lock;
+static SemaphoreHandle_t s_dispatch_lock;
 static QueueHandle_t s_uart_q;
 static link_handler_t s_handler;
 static uint8_t s_tx_body[FRAME_MAX_BODY];
 static uint8_t s_tx_enc[FRAME_MAX_ENCODED + 2];
+static uint8_t s_rx_body[FRAME_MAX_BODY]; /* s_dispatch_lock で保護 */
+static volatile link_src_t s_cur = LINK_UART;
+static volatile link_src_t s_active = LINK_UART;
+static volatile int64_t s_uart_seen = -UART_PRIORITY_US;
 
-void link_send(uint8_t type, uint8_t seq, const uint8_t *payload, size_t len)
+typedef struct {
+    uint8_t raw[FRAME_MAX_ENCODED + 16];
+    size_t rlen;
+    bool overflow;
+} parser_t;
+static parser_t s_parsers[LINK_COUNT];
+
+static const char *const SRC_NAME[LINK_COUNT] = {"uart", "ble"};
+
+#define DST_UART (1u << LINK_UART)
+#define DST_BLE (1u << LINK_BLE)
+
+static void send_to(unsigned dst, bool droppable, uint8_t type, uint8_t seq, const uint8_t *payload, size_t len)
 {
     if (len > FRAME_MAX_PAYLOAD || !s_tx_lock) {
         return;
     }
-    xSemaphoreTake(s_tx_lock, portMAX_DELAY);
+    /* ログは待たない（BLE の送信待ちと NimBLE ホストタスク内のログが互いに待つのを避ける） */
+    if (xSemaphoreTake(s_tx_lock, droppable ? pdMS_TO_TICKS(10) : portMAX_DELAY) != pdTRUE) {
+        return;
+    }
     s_tx_body[0] = type;
     s_tx_body[1] = seq;
     if (len) {
@@ -39,8 +65,18 @@ void link_send(uint8_t type, uint8_t seq, const uint8_t *payload, size_t len)
     s_tx_enc[0] = 0;
     size_t n = cobs_encode(s_tx_body, len + 4, &s_tx_enc[1]);
     s_tx_enc[n + 1] = 0;
-    uart_write_bytes(LINK_UART, s_tx_enc, n + 2);
+    if (dst & DST_UART) {
+        uart_write_bytes(LINK_UART_NUM, s_tx_enc, n + 2);
+    }
+    if ((dst & DST_BLE) && ble_link_ready()) {
+        ble_link_send(s_tx_enc, n + 2, droppable);
+    }
     xSemaphoreGive(s_tx_lock);
+}
+
+void link_send(uint8_t type, uint8_t seq, const uint8_t *payload, size_t len)
+{
+    send_to(DST_UART | DST_BLE, false, type, seq, payload, len);
 }
 
 void link_resp(uint8_t seq, uint8_t status, const uint8_t *data, size_t len)
@@ -58,8 +94,59 @@ void link_resp(uint8_t seq, uint8_t status, const uint8_t *data, size_t len)
     if (len) {
         memcpy(&buf[1], data, len);
     }
-    link_send(T_RESP, seq, buf, len + 1);
+    send_to(1u << s_cur, false, T_RESP, seq, buf, len + 1);
     xSemaphoreGive(lock);
+}
+
+link_src_t link_current_src(void) { return s_cur; }
+link_src_t link_active(void) { return s_active; }
+bool link_uart_active(void) { return esp_timer_get_time() - s_uart_seen < UART_PRIORITY_US; }
+
+void link_ble_disconnected(void)
+{
+    if (s_active == LINK_BLE) {
+        ESP_LOGI(TAG, "ble disconnected: release all");
+        usb_km_release_all();
+    }
+}
+
+/* 応答のない入力系（押下状態を送り続けるもの） */
+static bool is_input(uint8_t t)
+{
+    return t == T_KBD || t == T_MOUSE_REL || t == T_MOUSE_ABS || t == T_CONSUMER || t == T_SYSTEM || t == T_FOCUS;
+}
+
+/* どの経路からでも受け付け、操作先の経路を変えない要求 */
+static bool is_query(uint8_t t) { return t == T_PING || t == T_BLE_STATUS; }
+
+static void dispatch(link_src_t src, uint8_t type, uint8_t seq, const uint8_t *p, size_t len)
+{
+    if (src == LINK_UART) {
+        s_uart_seen = esp_timer_get_time();
+    }
+    s_cur = src;
+    if (is_query(type)) {
+        s_handler(type, seq, p, len);
+        return;
+    }
+    if (src == LINK_BLE && link_uart_active()) { /* UART 優先 */
+        if (!is_input(type)) {
+            link_resp(seq, ST_BUSY, NULL, 0);
+        }
+        return;
+    }
+    if (src != s_active) {
+        ESP_LOGI(TAG, "active link: %s -> %s", SRC_NAME[s_active], SRC_NAME[src]);
+        s_active = src;
+        usb_km_release_all(); /* 前の経路で押されたままのキーを残さない */
+    }
+    s_handler(type, seq, p, len);
+}
+
+/* ログ行の重要度（ESP_LOG の先頭 1 文字）。BLE には警告以上だけ送る */
+static bool log_important(const char *s, size_t n)
+{
+    return n && (s[0] == 'E' || s[0] == 'W');
 }
 
 /* ESP_LOG を LOG フレームとして送る */
@@ -75,60 +162,67 @@ static int log_vprintf(const char *fmt, va_list ap)
         len--;
     }
     if (len && !xPortInIsrContext()) {
-        link_send(T_LOG, 0, (const uint8_t *)buf, len);
+        unsigned dst = DST_UART | (log_important(buf, len) ? DST_BLE : 0);
+        send_to(dst, true, T_LOG, 0, (const uint8_t *)buf, len);
     }
     return n;
 }
 
+void link_feed(link_src_t src, const uint8_t *data, size_t n)
+{
+    parser_t *ps = &s_parsers[src];
+    for (size_t i = 0; i < n; i++) {
+        uint8_t c = data[i];
+        if (c != 0) {
+            if (ps->rlen < sizeof(ps->raw)) {
+                ps->raw[ps->rlen++] = c;
+            } else {
+                ps->overflow = true;
+            }
+            continue;
+        }
+        if (ps->rlen && ps->overflow) {
+            ESP_LOGW(TAG, "%s: frame too long (%u)", SRC_NAME[src], (unsigned)ps->rlen);
+            status_led_error();
+        } else if (ps->rlen) {
+            xSemaphoreTake(s_dispatch_lock, portMAX_DELAY);
+            int bl = cobs_decode(ps->raw, ps->rlen, s_rx_body, sizeof(s_rx_body));
+            if (bl >= 4) {
+                uint16_t crc = s_rx_body[bl - 2] | (s_rx_body[bl - 1] << 8);
+                if (crc16_ccitt(s_rx_body, bl - 2) == crc) {
+                    dispatch(src, s_rx_body[0], s_rx_body[1], &s_rx_body[2], bl - 4);
+                } else {
+                    ESP_LOGW(TAG, "%s: crc mismatch (len %d)", SRC_NAME[src], bl);
+                    status_led_error();
+                }
+            } else {
+                ESP_LOGW(TAG, "%s: bad cobs (raw %u)", SRC_NAME[src], (unsigned)ps->rlen);
+                status_led_error();
+            }
+            xSemaphoreGive(s_dispatch_lock);
+        }
+        ps->rlen = 0;
+        ps->overflow = false;
+    }
+}
+
 static void rx_task(void *arg)
 {
-    static uint8_t raw[FRAME_MAX_ENCODED + 16];
-    static uint8_t body[FRAME_MAX_BODY];
     uint8_t chunk[256];
-    size_t rlen = 0;
-    bool overflow = false;
     for (;;) {
         /* 1 バイト届くまで待ち、その後は届いている分だけ読む（まとめ待ちしない） */
-        int n = uart_read_bytes(LINK_UART, chunk, 1, portMAX_DELAY);
+        int n = uart_read_bytes(LINK_UART_NUM, chunk, 1, portMAX_DELAY);
         if (n == 1) {
             size_t avail = 0;
-            uart_get_buffered_data_len(LINK_UART, &avail);
+            uart_get_buffered_data_len(LINK_UART_NUM, &avail);
             if (avail > sizeof(chunk) - 1) avail = sizeof(chunk) - 1;
             if (avail) {
-                int m = uart_read_bytes(LINK_UART, chunk + 1, avail, 0);
+                int m = uart_read_bytes(LINK_UART_NUM, chunk + 1, avail, 0);
                 if (m > 0) n += m;
             }
         }
-        for (int i = 0; i < n; i++) {
-            uint8_t c = chunk[i];
-            if (c != 0) {
-                if (rlen < sizeof(raw)) {
-                    raw[rlen++] = c;
-                } else {
-                    overflow = true;
-                }
-                continue;
-            }
-            if (rlen && overflow) {
-                ESP_LOGW(TAG, "frame too long (%u)", (unsigned)rlen);
-                status_led_error();
-            } else if (rlen) {
-                int bl = cobs_decode(raw, rlen, body, sizeof(body));
-                if (bl >= 4) {
-                    uint16_t crc = body[bl - 2] | (body[bl - 1] << 8);
-                    if (crc16_ccitt(body, bl - 2) == crc) {
-                        s_handler(body[0], body[1], &body[2], bl - 4);
-                    } else {
-                        ESP_LOGW(TAG, "crc mismatch (len %d)", bl);
-                        status_led_error();
-                    }
-                } else {
-                    ESP_LOGW(TAG, "bad cobs (raw %u)", (unsigned)rlen);
-                    status_led_error();
-                }
-            }
-            rlen = 0;
-            overflow = false;
+        if (n > 0) {
+            link_feed(LINK_UART, chunk, n);
         }
     }
 }
@@ -148,6 +242,7 @@ esp_err_t link_start(int baud, link_handler_t handler)
 {
     s_handler = handler;
     s_tx_lock = xSemaphoreCreateMutex();
+    s_dispatch_lock = xSemaphoreCreateMutex();
     uart_config_t cfg = {
         .baud_rate = baud,
         .data_bits = UART_DATA_8_BITS,
@@ -156,12 +251,12 @@ esp_err_t link_start(int baud, link_handler_t handler)
         .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
         .source_clk = UART_SCLK_DEFAULT,
     };
-    ESP_ERROR_CHECK(uart_driver_install(LINK_UART, 8192, 8192, 16, &s_uart_q, 0));
-    ESP_ERROR_CHECK(uart_param_config(LINK_UART, &cfg));
+    ESP_ERROR_CHECK(uart_driver_install(LINK_UART_NUM, 8192, 8192, 16, &s_uart_q, 0));
+    ESP_ERROR_CHECK(uart_param_config(LINK_UART_NUM, &cfg));
     /* 既定の閾値（120/128 バイト）では 2 Mbaud で 40 µs しか余裕がなく、
      * FAT 処理中に次のフレームが届くと HW FIFO があふれる。早めに割り込ませる */
-    ESP_ERROR_CHECK(uart_set_rx_full_threshold(LINK_UART, 32));
-    ESP_ERROR_CHECK(uart_set_rx_timeout(LINK_UART, 4));
+    ESP_ERROR_CHECK(uart_set_rx_full_threshold(LINK_UART_NUM, 32));
+    ESP_ERROR_CHECK(uart_set_rx_timeout(LINK_UART_NUM, 4));
     esp_log_set_vprintf(log_vprintf);
     xTaskCreatePinnedToCore(rx_task, "link_rx", 16384, NULL, 7, NULL, 0); /* ROM の tdefl がスタックを多く使う */
     xTaskCreate(uart_evt_task, "link_evt", 3072, NULL, 5, NULL);

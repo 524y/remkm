@@ -43,6 +43,7 @@ ESP_VID = 0x303A
 KEEPALIVE_SEC = 0.3
 FOCUS_SEC = 1.0  # 基板 LED 用。ファームは 3 秒来ないと「手元アプリなし」表示
 RESCAN_SEC = 2.0
+RECONNECT_SEC = 10.0  # 接続できなかったときの再試行間隔（BLE の接続待ちで入力の処理が止まるため）
 TYPE_GAP_SEC = 0.008  # 端末からの文字入力: 押下・解放の間隔
 
 
@@ -155,6 +156,7 @@ class Agent:
         self.last_focus = 0.0
         self.stop = False
         self.storage: StorageFollower | None = None
+        self.retry_at = 0.0
         self.stdin_fd: int | None = sys.stdin.fileno() if sys.stdin and sys.stdin.isatty() else None
         self.stdin_dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self.stdin_buf = ""
@@ -169,6 +171,12 @@ class Agent:
             st = self.dev.ping()
             print(f"connected: {self.dev.port_name} fw={st.fw_ver} usb_mounted={st.usb_mounted} "
                   f"msc={st.msc_enabled}", flush=True)
+            if self.dev.link == "ble":
+                # 無線で（再）接続したことは必ず知らせる（見知らぬ接続に気付けるように）
+                notify(f"BLE で ESP32 に接続しました（{self.dev.port_name[4:]}）")
+                b = self.dev.ble_status()
+                if b.uart_active:
+                    notify("ESP32 は COM（有線）で使用中のため、BLE からの操作は受け付けられません")
             if st.msc_enabled and not self.args.no_sync and self.storage is None:
                 self.storage = StorageFollower(self, self.args.sync_dir)
                 print(f"storage: キーボードの操作先に連動（手元: {self.args.sync_dir}）", flush=True)
@@ -180,6 +188,7 @@ class Agent:
             if self.dev:
                 self.dev.close()
             self.dev = None
+            self.retry_at = time.monotonic() + RECONNECT_SEC
             print(f"device not available: {ex}", flush=True)
             return False
 
@@ -421,7 +430,7 @@ class Agent:
             if now >= next_scan:
                 next_scan = now + RESCAN_SEC
                 self.rescan()
-                if self.dev is None:
+                if self.dev is None and now >= self.retry_at:
                     self.ensure_device()
         return 0
 
@@ -443,7 +452,7 @@ class Agent:
 
 def parse_args(argv=None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(prog="remkm-agent")
-    ap.add_argument("--port")
+    ap.add_argument("--port", help="シリアルポート / ble / ble:AA:BB:CC:DD:EE:FF（省略時は COM 優先、なければ BLE）")
     ap.add_argument("--hotkey", default="rightctrl", help="ダブルタップで切替えるキー（evdev 名, 例: rightctrl, scrolllock）")
     ap.add_argument("--hotkey-window", type=float, default=0.4)
     ap.add_argument("--remote-os", choices=sorted(keymap.SPECIAL_COMBOS), default="native",

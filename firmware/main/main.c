@@ -5,6 +5,7 @@
 #include "freertos/task.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#include "ble_link.h"
 #include "frame.h"
 #include "link.h"
 #include "proto.h"
@@ -17,7 +18,7 @@ static const char *TAG = "remkm";
 
 #define LINK_BAUD 4000000
 #define DISK_BYTES (4 * 1024 * 1024)
-#define FW_VERSION "0.7.0"
+#define FW_VERSION "0.8.0"
 
 static bool s_msc_enabled;
 
@@ -232,6 +233,46 @@ static void handle(uint8_t type, uint8_t seq, const uint8_t *p, size_t len)
     case T_FS_FORMAT:
         link_resp(seq, storage_format(), NULL, 0);
         return;
+    case T_BLE_PAIR: { /* [host_addr:u8[6]]（表記順）→ passkey:u32 window_s:u8 */
+        if (link_current_src() != LINK_UART) { /* ペアリングは有線でつないだ手元 PC からだけ */
+            link_resp(seq, ST_DENIED, NULL, 0);
+            return;
+        }
+        uint32_t pk;
+        if (ble_link_pair_start(len >= 6 ? p : NULL, &pk) != ESP_OK) {
+            link_resp(seq, ST_ERR, NULL, 0);
+            return;
+        }
+        memcpy(buf, &pk, 4);
+        buf[4] = BLE_PAIR_WINDOW_S;
+        link_resp(seq, ST_OK, buf, 5);
+        return;
+    }
+    case T_BLE_UNPAIR:
+        if (link_current_src() != LINK_UART) {
+            link_resp(seq, ST_DENIED, NULL, 0);
+            return;
+        }
+        ble_link_unpair();
+        link_resp(seq, ST_OK, NULL, 0);
+        return;
+    case T_BLE_STATUS: {
+        ble_link_status_t bs;
+        ble_link_get_status(&bs);
+        buf[0] = link_current_src();
+        buf[1] = link_active();
+        buf[2] = link_uart_active();
+        buf[3] = bs.connected;
+        buf[4] = bs.secure;
+        buf[5] = bs.bonds;
+        buf[6] = bs.pair_left_s;
+        memcpy(&buf[7], &bs.mtu, 2);
+        memcpy(&buf[9], &bs.conn_itvl, 2);
+        buf[11] = bs.addr_type;
+        memcpy(&buf[12], bs.addr, 6);
+        link_resp(seq, ST_OK, buf, 18);
+        return;
+    }
     default:
         break;
     }
@@ -255,4 +296,7 @@ void app_main(void)
         s_msc_enabled = false;
     }
     usb_km_start(s_msc_enabled, on_led, on_usb_state);
+    if (ble_link_start() != ESP_OK) {
+        ESP_LOGE(TAG, "ble init failed; UART only");
+    }
 }

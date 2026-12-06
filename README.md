@@ -4,9 +4,12 @@
 ESP32-S3 はリモート PC からは普通の USB キーボード／マウス／マルチメディアキー／USB ストレージに見える（ドライバ不要・BIOS 可）。
 
 ```
-[ローカル PC] --COM(CH343, 2Mbps)--> [ESP32-S3] --ネイティブ USB--> [リモート PC]
+[ローカル PC] --COM(CH343, 4Mbps)--> [ESP32-S3] --ネイティブ USB--> [リモート PC]
+              --または BLE（無線）-->
   host/remkm (Python)                firmware (ESP-IDF)               HID KBD(Boot) / Mouse / Abs / MSC
 ```
+
+ローカル PC とは COM（有線）でも BLE（無線）でもつなげる。両方使える場合は COM が優先。
 
 ## 構成
 
@@ -42,7 +45,8 @@ idf.py -p /dev/serial/by-id/usb-1a86_USB_Single_Serial_*-if00 -b 921600 flash
 | 赤 | リモート PC と USB がつながっていない |
 | 点滅 | ストレージの読み書き中（切り替えない方がよい） |
 | ゆっくり明滅 | リモート PC がスリープ中 |
-| 赤が一瞬 | シリアルの受信エラー |
+| 赤が一瞬 | シリアル / BLE の受信エラー |
+| 紫の点滅 | BLE のペアリング受付中（`remkm.cli pair` の実行中） |
 
 `python -m remkm.cli focus local|remote|none` で色を確認できる。
 
@@ -67,6 +71,29 @@ cd host
   明るさキーの Video Bus もリモート中は独占する。電源/スリープキーを持つデバイス（ThinkPad Extra Buttons 等）は対象外
 - マイクミュート / 表示切替キーは HID に OS 共通のキーが無いため `--remote-os` で送り方を選ぶ:
   `native`（既定: HID System Control 0xA9 / 0xB5 のまま。Linux で動作確認済み）、`windows`（Win+Alt+K / Win+P）、`linux`（F20 / Super+P）
+
+## BLE（無線）で使う
+
+最初に一度だけ、ESP32 の COM 側を手元 PC に USB でつないでペアリングする。
+
+```sh
+cd host
+../.venv/bin/python -m remkm.cli pair      # COM 経由でパスキーを受け取り、BLE で自動入力してペアリング
+```
+
+その後は COM 側の USB を外せば、手元アプリ・CLI は自動で BLE を使う（`--port ble` で明示もできる）。
+ESP32 の電源はリモート PC 側の USB から取れる。
+
+- **ペアリングは COM（有線）経由でしかできない**。パスキーは毎回乱数で、ケーブルの中だけで受け渡す。
+  ESP32 が受け付けるのは `pair` 実行後の 60 秒だけで、それ以外はボンド済みでない相手との接続をすぐ切る
+- ボンドは 1 台だけ。`pair` し直すと前の相手は無効になる
+- 暗号化は BLE（LE Secure Connections）に任せている。ESP32 のフラッシュは暗号化していない
+- **ESP32 を紛失・盗難したら** `python -m remkm.cli unpair` を実行する（手元 PC のボンドを消すので、以後つながらない。
+  COM がつながっていれば ESP32 側のボンドも消す）
+- 手元アプリは BLE で接続するたびに通知を出す
+- COM で手元アプリ・CLI が動いている間（最後の通信から 3 秒）は、BLE からの操作を受け付けない（COM 優先）
+- 遅延は往復約 30 ms（COM は 1 ms 未満）。ファイル転送は約 60 KiB/s（圧縮が効くデータはそれ以上）
+- `python -m remkm.cli ble` で状態（接続・暗号化・ボンド数・接続間隔 等）を表示
 
 ## ストレージ（コピペ代わりのファイル受け渡し）
 
@@ -109,7 +136,8 @@ python -m remkm.cli msc off|on       # ストレージ機能自体の ON/OFF（U
 ```sh
 cd host && ../.venv/bin/python -m pytest -q tests/test_*.py
 # 実機（ネイティブ USB もこの PC に接続した状態）
-sg input -c ".venv/bin/python -I host/tests/e2e.py"
+sg input -c ".venv/bin/python -I host/tests/e2e.py"              # COM 経由
+sg input -c ".venv/bin/python -I host/tests/e2e.py --port ble"   # BLE 経由（pair 済みで）
 ```
 
 ## 注意
