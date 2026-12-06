@@ -46,6 +46,7 @@ cd host && ../.venv/bin/python -m remkm.cli ping
 
 ## 作業上の決まり
 
+- コミットは main に直接してよい（一人プロジェクト）。手順ごとに E2E が通ってからコミットする
 - **プロトコルを変えるときは 3 か所を同時に更新**: `docs/protocol.md`、`firmware/main/proto.h`、`host/remkm/protocol.py`（+ `device.py`）
 - **書き込み前に手元アプリ（agent / cli）を終了**。COM ポートが競合すると esptool が失敗し、ESP32 が書き込みモードで止まる。
   ユーザーが起動したプロセスは勝手に止めず、終了を頼む
