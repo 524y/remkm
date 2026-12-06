@@ -258,9 +258,18 @@ ESP32 は CDC のバイト列をそのまま中継する。
 
 ## 未確認（Windows 実機で確かめること）
 
-- CDC の COM ポートがドライバ追加なしで現れるか（Windows 10 / 11）。複合デバイスとして正しく認識されるか
+- CDC の COM ポートがドライバ追加なしで現れるか: Windows 11 は確認済み（下記）。Windows 10 は未確認
 - .ps1 の右クリック「PowerShell で実行」が、既定の実行ポリシー（Restricted）で動くか。Windows 11 でメニューのどこに出るか
 - `-ExecutionPolicy Bypass` がグループポリシーのない環境で効くか
+- 確認済み（Win11 VM・SPICE の USB リダイレクト、fw 0.10.0、構成 4A12、2026-12-06）:
+  - USB Composite Device として認識し、子の 9 デバイスはすべて Status OK。HID の子は 5 つ（COL01 キーボード、COL02 マウス、
+    COL03 consumer control、COL04 system controller、COL05 マウス＝絶対ポインタ）。MSC は No Media（想定どおり）
+  - CDC は「USB シリアル デバイス (COM3)」で、ドライバは標準の usbser.inf / usbser（ドライバ追加なし）
+  - PowerShell の `SerialPort`（DtrEnable）で開くと Linux 側に EVENT_CDC_STATE 1、閉じると 0 が届く。
+    日本語・改行を含む UTF-8 のバイト列が両方向でそのまま届く（29 バイト / 27 バイト）
+  - 注意: BOM なし UTF-8 の .ps1 は Windows PowerShell 5.1 が CP932 として読むので、スクリプト内の日本語リテラルが化ける。
+    手順 4 の clip.ps1 は ASCII だけで書く（日本語は実行時のクリップボードの中身だけにする）か、BOM 付き UTF-8 で置く
+  - 入力（キー・マウス）が Windows に実際に効くかは未確認（VM 内のセッションには対話デスクトップがないため）
 - 確認済み（Win11 VM・SPICE の USB リダイレクト、fw 0.9.1、2026-12-06）:
   - 起動直後（media local）: ディスクは No Media。ただしドライブ文字（E:）はサイズ 0 のリムーバブルとして残る
   - media remote で E: に FAT が現れる。Windows は `System Volume Information` を作る（同期の対象外なので影響なし）

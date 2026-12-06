@@ -73,6 +73,8 @@ cd host && ../.venv/bin/python -m remkm.cli ping
 - UART の受信はまとめ待ちしない（`uart_read_bytes` を長いタイムアウトで呼ぶと押下と解放が同時に処理され、押下が消える）
 - UART の RX FIFO 割り込み閾値は 32 バイトに下げてある（既定 120/128 だと、FAT 処理中に次のフレームが届くと
   HW FIFO があふれる）。リンクは 4 Mbaud、ホストは最大 4 フレームを応答待ちせずに送る
+- ESP32 の COM ポート（CH343）を 2 つのプロセスで同時に開かない（受信が両方に分かれてフレームが壊れ、イベントを取りこぼす）。
+  `remkm.cli cdc cat` を動かしたまま `cdc send` や `ping` を実行しても同じ
 - ホスト側 `serial.read(n)` は n バイトか timeout まで待つ。受信ループは `read(1)` + `in_waiting` で読む
 - 圧縮転送（FS_*_Z）は ESP32-S3 ROM の miniz。`tdefl` はスタックを多く使うので link_rx のスタックは 16 KiB
   （6 KiB ではスタックオーバーフローで再起動した）。ROM の tdefl は遅いので、デバイス側の圧縮（pull）は 4 倍以上縮むときだけ
