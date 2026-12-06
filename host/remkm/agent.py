@@ -14,6 +14,9 @@
 ストレージ（MSC）が有効なら、ストレージはキーボードの操作先についていく（--no-sync で無効）:
   ローカルへ戻る → media local にして、ストレージと手元ディレクトリを同期（衝突時はストレージ優先）
   リモートへ移る → 同期（衝突時は手元優先）してから media remote
+ESP32 は起動直後 media local（リモートからはドライブが見えない）。手元アプリの同期が済んでから見せる。
+終了時は最終同期してから --on-exit に従う: local（既定。リモートからは見えなくなる）/ remote（見せたまま）/
+keep（同期せず今の状態のまま）。SIGKILL・切断などで終了処理が動かなかった場合は、次回起動時の同期で手元に来る
 """
 
 from __future__ import annotations
@@ -45,6 +48,7 @@ FOCUS_SEC = 1.0  # 基板 LED 用。ファームは 3 秒来ないと「手元�
 RESCAN_SEC = 2.0
 RECONNECT_SEC = 10.0  # 接続できなかったときの再試行間隔（BLE の接続待ちで入力の処理が止まるため）
 TYPE_GAP_SEC = 0.008  # 端末からの文字入力: 押下・解放の間隔
+ON_EXIT_CHOICES = ("local", "remote", "keep")  # 終了時のストレージ（--on-exit）
 
 
 def classify(dev: evdev.InputDevice) -> str | None:
@@ -92,7 +96,8 @@ class StorageFollower:
             self.target = remote
             self.cv.notify_all()
 
-    def stop(self, timeout: float = 60.0) -> None:
+    def stop(self, timeout: float = 60.0) -> bool:
+        """同期スレッドを止める（実行中の同期は終わるまで待つ。未処理の切替は捨てる）。止まれば True。"""
         with self.cv:
             self.stopping = True
             self.target = None
@@ -100,6 +105,27 @@ class StorageFollower:
             if self.busy:
                 print("ストレージの同期が終わるのを待っています…（もう一度 Ctrl+C で中断）", flush=True)
         self.thread.join(timeout)
+        return not self.thread.is_alive()
+
+    def finish(self, on_exit: str, timeout: float = 60.0) -> None:
+        """終了時の処理。同期スレッドを止めてから、on_exit に従って最終同期する。
+
+        local: 同期して media local（手元アプリがいない間は誰も同期しないので、リモートに見せない）
+        remote: 同期して media remote / keep: 何もしない（media は今のまま）
+        """
+        if not self.stop(timeout):
+            notify("ストレージの同期が終わらないため、終了時の同期をしません")
+            return
+        if on_exit == "keep":
+            return
+        if self.agent.dev is None:
+            print("ESP32 に接続していないため、終了時の同期をしません", flush=True)
+            return
+        print("終了時の同期をしています…（もう一度 Ctrl+C で中断）", flush=True)
+        try:
+            self._apply(on_exit == "remote")
+        except Exception as ex:  # noqa: BLE001
+            notify(f"終了時のストレージ同期に失敗: {ex}")
 
     def _loop(self) -> None:
         while True:
@@ -436,11 +462,14 @@ class Agent:
 
     def shutdown(self) -> None:
         self.stop = True
-        if self.storage:
-            self.storage.stop()
         if self.remote:
-            self.set_remote(False, reason="終了")
+            self.set_remote(False, reason="終了")  # 入力の独占を先に解く（同期を待つ間も手元で使えるように）
         self.ungrab_all()
+        if self.storage:
+            try:
+                self.storage.finish(self.args.on_exit)
+            except KeyboardInterrupt:
+                print("終了時の同期を中断しました（次回起動時の同期で手元にそろいます）", flush=True)
         if self.dev:
             try:
                 self.dev.focus(P.FOCUS_NONE)
@@ -470,6 +499,9 @@ def parse_args(argv=None) -> argparse.Namespace:
                     help="ストレージと同期する手元ディレクトリ（既定: $REMKM_DIR か ~/remkm-storage）")
     ap.add_argument("--no-sync", action="store_true",
                     help="ストレージを操作先に連動させない（media は remkm.cli media で手動切替）")
+    ap.add_argument("--on-exit", choices=ON_EXIT_CHOICES, default="local",
+                    help="終了時のストレージ: local=同期してリモートに見せない（既定）、remote=同期してリモートに見せる、"
+                         "keep=同期せず今のまま")
     ap.add_argument("-v", "--verbose", action="store_true")
     return ap.parse_args(argv)
 

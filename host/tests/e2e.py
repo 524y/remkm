@@ -419,8 +419,23 @@ def test_agent_storage(dev: Device) -> None:
                 ag.set_remote(True); ag.set_remote(False)
             ag.set_remote(True)
             check("rapid toggles end remote", settle(ag.storage) and dev.ping().media_owner == 1)
-            ag.set_remote(False)
-            settle(ag.storage)
+            # 終了時（--on-exit）: リモート操作中に終了 → 同期して local
+            with open(os.path.join(d, names[0]), "wb") as f:
+                f.write(b"edited before exit")
+            ag.storage.finish("local")
+            check("on-exit local: media local", dev.ping().media_owner == 0)
+            check("on-exit local: synced", dev.fs_read(names[0]) == b"edited before exit")
+            ag.storage = A.StorageFollower(ag, d)
+            with open(os.path.join(d, names[0]), "wb") as f:
+                f.write(b"edited before exit 2")
+            ag.storage.finish("remote")
+            check("on-exit remote: media remote", dev.ping().media_owner == 1)
+            ag.storage = A.StorageFollower(ag, d)
+            ag.storage.finish("keep")
+            check("on-exit keep: media unchanged", dev.ping().media_owner == 1)
+            dev.media(False)
+            check("on-exit remote: synced", dev.fs_read(names[0]) == b"edited before exit 2")
+            ag.remote = False
         finally:
             ag.storage.stop()
             dev.media(False)
@@ -491,7 +506,8 @@ def main() -> int:
             print(f"  ({role} {d.path} は他プロセスが使用中)")
     try:
         with Device(args.port) as dev:
-            print("ping:", dev.ping())
+            st0 = dev.ping()
+            print("ping:", st0)
             test_link(dev)
             test_keyboard(dev, grabbed.get("keyboard"))
             test_consumer(dev, grabbed.get("consumer"))
@@ -503,6 +519,8 @@ def main() -> int:
             test_storage(dev)
             test_pull_sync(dev)
             test_agent_storage(dev)
+            if st0.msc_enabled:
+                dev.media(bool(st0.media_owner))  # 試験前の media に戻す
             dev.release_all()
     finally:
         for d in grabbed.values():

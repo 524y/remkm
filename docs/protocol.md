@@ -74,6 +74,7 @@ body = type:u8  seq:u8  payload[0..1024]  crc16:u16le
 | 0x32 | BLE_STATUS | なし | RESP + ble_status |
 
 FS_* は media owner = local のときのみ受け付ける（remote 中は `BUSY`）。
+起動直後の media owner は local（fw 0.9.0 から。それより前は remote）。リモートに見せるにはホストが MEDIA remote を送る。
 BLE_PAIR / BLE_UNPAIR を BLE から送ると `DENIED`。
 
 ## デバイス → ホスト

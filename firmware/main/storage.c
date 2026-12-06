@@ -86,7 +86,9 @@ esp_err_t storage_init(size_t bytes, storage_owner_cb_t cb)
             .do_not_format = false,
             .format_flags = FM_FAT | FM_SFD,
         },
-        /* 最初に APP でマウント → 未フォーマットならフォーマットされる → その後 USB へ */
+        /* APP でマウント（未フォーマットならフォーマットされる）。起動直後の RAM ディスクは空で、
+         * リモートが書いた内容は手元に控えがないまま電源断で消えるので、手元アプリが同期して
+         * MEDIA remote を送るまで USB には渡さない（リモートからは「メディアなし」） */
         .mount_point = TINYUSB_MSC_STORAGE_MOUNT_APP,
     };
     err = tinyusb_msc_new_storage_blockdev(&cfg, &s_msc);
@@ -95,9 +97,8 @@ esp_err_t storage_init(size_t bytes, storage_owner_cb_t cb)
         return err;
     }
     s_kib = bytes / 1024;
-    err = tinyusb_msc_set_storage_mount_point(s_msc, TINYUSB_MSC_STORAGE_MOUNT_USB);
-    ESP_LOGI(TAG, "ramdisk %u KiB in PSRAM", (unsigned)s_kib);
-    return err;
+    ESP_LOGI(TAG, "ramdisk %u KiB in PSRAM (media local)", (unsigned)s_kib);
+    return ESP_OK;
 }
 
 bool storage_enabled(void) { return s_msc != NULL; }
