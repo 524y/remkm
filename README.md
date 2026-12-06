@@ -3,6 +3,9 @@
 手元の Linux PC のキーボード・マウスで、別の PC（リモート）を操作する。
 間に ESP32-S3 をはさみ、リモートからは普通の USB キーボード／マウス／USB メモリに見える（ドライバ不要・BIOS でも使える）。
 
+> **試作段階です。** USB の VID/PID（303A:4A10〜4A12）は正式な割り当てを受けていない仮の値です。
+> 個人での試用にとどめ、この値のまま配布・販売しないでください。
+
 ```
 [手元 PC (Linux)] ──COM 有線 or BLE 無線──> [ESP32-S3] ──USB──> [リモート PC]
   host/remkm (Python)                        firmware (ESP-IDF)
@@ -155,7 +158,8 @@ python -m remkm.cli reset                 # ESP32 をリセット
     入れて ESP32 を除外する。入れないと、ESP32 が出したキーを keyd が出し直し、それを手元アプリがまた ESP32 に送って入力がループする。
     除外は普段の使い方に影響しないので、入れたままでよい
 - リモートが Linux なら、ストレージは `udisksctl power-off` でなく unmount / 取り出しで外す
-- VID/PID（303A:4A10〜4A12）は試作用の仮値
+- VID/PID（303A:4A10〜4A12）は試作用の仮値。303A は Espressif の VID で、PID は割り当てを受けていない。
+  USB 構成ごとに別の PID を使っている（Windows が VID/PID ごとに構成を覚えるため）
 
 ## 開発者向け
 
