@@ -20,7 +20,16 @@
 
 ## 検討
 
-- [ ] 手元アプリ終了時の media の扱い（現状はそのまま。ローカル操作中に終了するとリモートからドライブが見えないまま）
+- [ ] 手元アプリ終了時の media の扱い → 同期して local にする方針（docs/design-clipboard.md の手順 1）
+
+## クリップボード共有（設計: docs/design-clipboard.md）
+
+- [ ] 手順 1: 起動時はストレージをリモートに見せない（media local で起動）・手元アプリ終了時に同期して local（`--on-exit`）
+- [ ] 手順 2: CDC-ACM の追加（PID 4A12）と中継フレーム（proto v6）。手元 Linux の ttyACM で E2E
+- [ ] 手順 3: 手元アプリのクリップボード共有（`--clip off|manual|auto`、wl-clipboard / xclip）
+- [ ] 手順 4: Windows 側のスクリプト（remkm.cmd / clip.ps1）とストレージへの配置。Windows 実機で確認
+- [ ] 手順 5: ローカルへ戻る前にリモートで取り出し（EJECT → EVENT_MEDIA を待って同期）
+- [ ] 検討: B 方式（ファイルも CDC で同期し、ストレージはスクリプト置き場だけにする）、画像のクリップボード
 
 ## 手元アプリ
 

@@ -1,7 +1,8 @@
 # CLAUDE.md
 
 ESP32-S3 を USB HID（キーボード/マウス/メディアキー）+ MSC にして、ローカル Linux からリモート PC を操作するプロジェクト。
-全体像と使い方は README.md、シリアルプロトコルは docs/protocol.md、残作業は docs/TODO.md。
+全体像と使い方は README.md、シリアルプロトコルは docs/protocol.md、残作業は docs/TODO.md、
+設計中の機能（クリップボード共有・ストレージの扱いの見直し）は docs/design-clipboard.md。
 
 ユーザーとのやり取り・コメント・ドキュメントは日本語。
 
