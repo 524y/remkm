@@ -404,8 +404,8 @@ def test_agent_storage(dev: Device) -> None:
     names = ("e2e-agent.txt", "e2e-agent2.txt")
     with tempfile.TemporaryDirectory() as d:
         ag = A.Agent(A.parse_args(["--sync-dir", d]))
-        ag.dev = dev
-        ag.storage = A.StorageFollower(ag, d)
+        ag.conn.attach(dev)
+        ag.storage = ag.new_storage()
         try:
             ag.storage.request(False)  # 起動時: ローカル
             check("start: sync + media local", settle(ag.storage) and dev.ping().media_owner == 0)
@@ -434,12 +434,12 @@ def test_agent_storage(dev: Device) -> None:
             ag.storage.finish("local")
             check("on-exit local: media local", dev.ping().media_owner == 0)
             check("on-exit local: synced", dev.fs_read(names[0]) == b"edited before exit")
-            ag.storage = A.StorageFollower(ag, d)
+            ag.storage = ag.new_storage()
             with open(os.path.join(d, names[0]), "wb") as f:
                 f.write(b"edited before exit 2")
             ag.storage.finish("remote")
             check("on-exit remote: media remote", dev.ping().media_owner == 1)
-            ag.storage = A.StorageFollower(ag, d)
+            ag.storage = ag.new_storage()
             ag.storage.finish("keep")
             check("on-exit keep: media unchanged", dev.ping().media_owner == 1)
             dev.media(False)
@@ -722,9 +722,8 @@ def test_agent_clip(dev: Device) -> None:
 
     def start(mode, board):
         ag = A.Agent(A.parse_args(["--clip", mode]))
-        ag.dev = dev
+        ag.conn.attach(dev)
         ag.clip = ClipShare(mode, board, lambda: ag.dev, A.notify)
-        dev.on_event = ag.on_device_event
         ag.clip.connected(dev.ping().cdc_dtr)
         ag.clip.wait_idle()
         return ag
@@ -885,10 +884,9 @@ def test_agent_eject(dev: Device) -> None:
     script = None
     with tempfile.TemporaryDirectory() as d:
         ag = A.Agent(A.parse_args(["--sync-dir", d, "-v"]))
-        ag.dev = dev
-        ag.storage = A.StorageFollower(ag, d)
+        ag.conn.attach(dev)
+        ag.storage = ag.new_storage()
         ag.clip = ClipShare("manual", MemBoard(), lambda: ag.dev, A.notify, on_eject_fail=ag.on_eject_fail)
-        dev.on_event = ag.on_device_event
         try:
             ag.storage.request(False)
             settle(ag.storage)

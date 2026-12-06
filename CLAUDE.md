@@ -18,6 +18,7 @@ ESP32-S3 を USB HID（キーボード/マウス/メディアキー）+ MSC に�
   - `agent.py` 手元アプリ（入力の横取り・転送・ホットキー）/ `translate.py` evdev→HID 変換（I/O なしの純粋ロジック）
   - `clip.py` クリップボード共有の CDC 上のメッセージと状態（I/O なし）/ `clipboard.py` 手元のクリップボード（wl-clipboard / xclip）と
     `ClipShare`（CDC とのやり取りを別スレッドで）
+  - `connection.py` 手元アプリの接続・再接続（別スレッド。Device を開閉するのはここだけ）
   - `device.py` デバイス通信（UART / BLE を選ぶ）/ `ble.py` BLE 経路（bleak）とペアリング（BlueZ D-Bus）
   - `protocol.py` フレーミング / `keymap.py` キー対応表 / `cli.py` 確認用 CLI
 - `host/tests/` — `test_*.py` は pytest 単体テスト、`e2e.py` は実機テスト

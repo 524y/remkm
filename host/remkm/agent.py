@@ -50,7 +50,8 @@ from . import clipboard
 from . import sync
 from . import winscript
 from .clipboard import ClipShare
-from .device import Device, DeviceError
+from .connection import Connection
+from .device import Device, DeviceError, Status
 from .translate import (ComboDetector, HotkeyDetector, KeyboardState, PointerTranslator, SharedButtons, TouchpadTranslator,
                         line_to_strokes, parse_combo)
 
@@ -58,7 +59,6 @@ ESP_VID = 0x303A
 KEEPALIVE_SEC = 0.3
 FOCUS_SEC = 1.0  # 基板 LED 用。ファームは 3 秒来ないと「手元アプリなし」表示
 RESCAN_SEC = 2.0
-RECONNECT_SEC = 10.0  # 接続できなかったときの再試行間隔（BLE の接続待ちで入力の処理が止まるため）
 TYPE_GAP_SEC = 0.008  # 端末からの文字入力: 押下・解放の間隔
 ON_EXIT_CHOICES = ("local", "remote", "keep")  # 終了時のストレージ（--on-exit）
 EJECT_TIMEOUT = 10.0  # リモートのスクリプトに取り出しを頼んでから、ESP32 が local になるのを待つ時間
@@ -97,9 +97,12 @@ class StorageFollower:
     取り出せなければ（EJECT_FAIL）リモートに見せたままにし（held）、次にリモートへ移るときも触らない。
     """
 
-    def __init__(self, agent: "Agent", directory: str):
-        self.agent = agent
+    def __init__(self, directory: str, get_dev, get_clip=lambda: None, verbose: bool = False):
+        """get_dev: 今の Device（なければ None）を返す関数。get_clip: 今の ClipShare（なければ None）を返す関数。"""
         self.directory = directory
+        self.get_dev = get_dev
+        self.get_clip = get_clip
+        self.verbose = verbose
         self.target: bool | None = None  # True=remote
         self.cv = threading.Condition()
         self.busy = False
@@ -157,7 +160,7 @@ class StorageFollower:
             return
         if on_exit == "keep":
             return
-        if self.agent.dev is None:
+        if self.get_dev() is None:
             print("ESP32 に接続していないため、終了時の同期をしません", flush=True)
             return
         print("終了時の同期をしています…（もう一度 Ctrl+C で中断）", flush=True)
@@ -186,7 +189,7 @@ class StorageFollower:
     def _eject(self, dev) -> str:
         """リモートで取り出してもらう。ok / fail（EJECT_FAIL）/ none（EJECT_NONE: ドライブが見えていない）/
         timeout / skip（頼めない・不要）/ abort（逆向きの切替が来た）"""
-        clip = self.agent.clip
+        clip = self.get_clip()
         if clip is None or not clip.session.connected or dev.ping().media_owner != 1:
             return "skip"
         with self.cv:
@@ -216,7 +219,7 @@ class StorageFollower:
                 self.ejecting = False
 
     def _apply(self, remote: bool) -> None:
-        dev = self.agent.dev
+        dev = self.get_dev()
         if dev is None:
             return
         if remote and self.held:
@@ -237,9 +240,9 @@ class StorageFollower:
             self.held = False
             if r == "timeout":
                 notify("リモートのスクリプトが取り出しに応答しないため、ストレージを強制的に切り替えます")
-            elif r == "ok" and self.agent.args.verbose:
+            elif r == "ok" and self.verbose:
                 print(f"storage: リモートで取り出しました {time.monotonic() - t:.1f}s", flush=True)
-            elif r == "none" and self.agent.args.verbose:
+            elif r == "none" and self.verbose:
                 print(f"storage: リモートにドライブが見えていません（{self.eject_fail}）", flush=True)
         t0 = time.monotonic()
         dev.media(False)  # remote 中は FS を触れない。リモート側からは「メディアなし」になる
@@ -251,7 +254,7 @@ class StorageFollower:
         if res.changed() or res.conflicts or not res.trusted:
             extra = "" if res.trusted else "（ストレージが初期化されていたので削除は反映せず）"
             notify(f"ストレージ同期: {res.summary()}{extra} {dt:.1f}s")
-        elif self.agent.args.verbose:
+        elif self.verbose:
             print(f"storage sync: 変更なし {dt:.1f}s（読んだファイル {res.reads}）", flush=True)
         for name in res.skipped:
             print(f"storage sync: 対象外 {name!r}（サブディレクトリ / FAT に置けない名前 / リモート用スクリプトと同じ名前）", flush=True)
@@ -265,7 +268,11 @@ class StorageFollower:
 class Agent:
     def __init__(self, args):
         self.args = args
-        self.dev: Device | None = None
+        # 接続・再接続は Connection のスレッドが行う（BLE の接続待ちの間もホットキーが効くように）
+        self.conn = Connection(self.open_device, self.on_connected, self.on_disconnected, self.on_connect_error)
+        self.conn.subscribe(self.on_device_event)
+        self.dev_lost = False  # 切断に入力のスレッドで対応する（リモートモードの解除）
+        self.last_error: str | None = None
         self.remote = False
         self.inputs: dict[str, tuple[evdev.InputDevice, str, object]] = {}  # path -> (dev, kind, translator)
         self.grabbed: set[str] = set()
@@ -277,7 +284,6 @@ class Agent:
         self.last_focus = 0.0
         self.stop = False
         self.storage: StorageFollower | None = None
-        self.retry_at = 0.0
         self.stdin_fd: int | None = sys.stdin.fileno() if sys.stdin and sys.stdin.isatty() else None
         self.stdin_dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self.stdin_buf = ""
@@ -299,58 +305,54 @@ class Agent:
             self.clip_keys = None
             return
         log = (lambda m: print(m, flush=True)) if self.args.verbose else None
-        self.clip = ClipShare(self.args.clip, board, lambda: self.dev, notify, log, on_eject_fail=self.on_eject_fail)
+        self.clip = ClipShare(self.args.clip, board, lambda: self.conn.dev, notify, log, on_eject_fail=self.on_eject_fail)
         print(f"clipboard: {self.args.clip}（{board.name}）{self.args.hotkey} を 3 回タップで切替＋クリップボードを持っていく。"
               f"切り替えずに 手元 → リモート {self.args.clip_push_key}、リモート → 手元 {self.args.clip_pull_key}", flush=True)
 
-    # --- device ---------------------------------------------------------
-    def ensure_device(self) -> bool:
-        if self.dev is not None:
-            return True
-        try:
-            self.dev = Device(self.args.port, on_log=lambda s: print(f"[dev] {s}") if self.args.verbose else None,
-                              on_event=self.on_device_event)
-            st = self.dev.ping()
-            print(f"connected: {self.dev.port_name} fw={st.fw_ver} usb_mounted={st.usb_mounted} "
-                  f"msc={st.msc_enabled}", flush=True)
-            if self.dev.link == "ble":
-                # 無線で（再）接続したことは必ず知らせる（見知らぬ接続に気付けるように）
-                notify(f"BLE で ESP32 に接続しました（{self.dev.port_name[4:]}）")
-                b = self.dev.ble_status()
-                if b.uart_active:
-                    notify("ESP32 は COM（有線）で使用中のため、BLE からの操作は受け付けられません")
-            if st.msc_enabled and not self.args.no_sync and self.storage is None:
-                self.storage = StorageFollower(self, self.args.sync_dir)
-                print(f"storage: キーボードの操作先に連動（手元: {self.args.sync_dir}）", flush=True)
-            if self.storage:
-                self.storage.request(self.remote)
-            if self.clip:
-                if st.usb_mode == P.USB_KM_MSC_CDC:
-                    self.clip.connected(st.cdc_dtr)
-                else:
-                    print("clipboard: USB 構成が cdc ではないので共有できません（remkm.cli msc cdc）", flush=True)
-            self.send_focus()
-            return True
-        except Exception as ex:  # noqa: BLE001
-            if self.dev:
-                self.dev.close()
-            self.dev = None
-            self.retry_at = time.monotonic() + RECONNECT_SEC
-            print(f"device not available: {ex}", flush=True)
-            return False
+    # --- device（Connection のスレッドから呼ばれる） -----------------------
+    @property
+    def dev(self) -> Device | None:
+        return self.conn.dev
 
-    def drop_device(self, why: str) -> None:
+    def new_storage(self) -> StorageFollower:
+        return StorageFollower(self.args.sync_dir, lambda: self.conn.dev, lambda: self.clip, self.args.verbose)
+
+    def open_device(self, on_event, on_disconnect) -> Device:
+        return Device(self.args.port, on_log=lambda s: print(f"[dev] {s}") if self.args.verbose else None,
+                      on_event=on_event, on_disconnect=on_disconnect)
+
+    def on_connected(self, dev: Device, st: Status) -> None:
+        self.last_error = None
+        print(f"connected: {dev.port_name} fw={st.fw_ver} usb_mounted={st.usb_mounted} "
+              f"msc={st.msc_enabled}", flush=True)
+        if dev.link == "ble":
+            # 無線で（再）接続したことは必ず知らせる（見知らぬ接続に気付けるように）
+            notify(f"BLE で ESP32 に接続しました（{dev.port_name[4:]}）")
+            b = dev.ble_status()
+            if b.uart_active:
+                notify("ESP32 は COM（有線）で使用中のため、BLE からの操作は受け付けられません")
+        if st.msc_enabled and not self.args.no_sync and self.storage is None:
+            self.storage = self.new_storage()
+            print(f"storage: キーボードの操作先に連動（手元: {self.args.sync_dir}）", flush=True)
+        if self.storage:
+            self.storage.request(self.remote)
+        if self.clip:
+            if st.usb_mode == P.USB_KM_MSC_CDC:
+                self.clip.connected(st.cdc_dtr)
+            else:
+                print("clipboard: USB 構成が cdc ではないので共有できません（remkm.cli msc cdc）", flush=True)
+        self.send_focus()
+
+    def on_disconnected(self, why: str) -> None:
         print(f"device lost: {why}", flush=True)
-        try:
-            if self.dev:
-                self.dev.close()
-        except Exception:  # noqa: BLE001
-            pass
-        self.dev = None
         if self.clip:
             self.clip.disconnected()
-        if self.remote:
-            self.set_remote(False, reason="デバイス切断")
+        self.dev_lost = True
+
+    def on_connect_error(self, why: str) -> None:
+        if why != self.last_error:  # 同じ理由は繰り返さない（再試行のたびに出さない）
+            print(f"device not available: {why}", flush=True)
+        self.last_error = why
 
     def on_eject_fail(self, reason: str, none: bool = False) -> None:
         if self.storage:
@@ -368,14 +370,16 @@ class Agent:
         elif ftype in (P.EVENT_CDC, P.EVENT_CDC_STATE) and self.clip:
             self.clip.on_device_event(ftype, payload)
 
-    def send(self, fn, *a) -> None:
-        if not self.dev:
+    def send(self, fn) -> None:
+        """fn(dev) で今の Device に送る。失敗したら Connection に知らせる（閉じてつなぎ直すのはあちら）。"""
+        dev = self.conn.dev
+        if dev is None:
             return
         try:
-            fn(*a)
+            fn(dev)
             self.last_sent = time.monotonic()
         except (OSError, DeviceError) as ex:
-            self.drop_device(str(ex))
+            self.conn.lost(dev, str(ex))
 
     # --- input devices --------------------------------------------------
     def rescan(self) -> None:
@@ -444,8 +448,9 @@ class Agent:
             if on == self.remote:
                 return
             if on:
-                if not self.ensure_device():
-                    notify("ESP32 に接続できないためリモートに切り替えられません")
+                if self.conn.dev is None:
+                    self.conn.kick()
+                    notify("ESP32 に接続していないためリモートに切り替えられません（接続を試みています）")
                     return
                 self.kbd.clear()
                 self.buttons.clear()
@@ -461,9 +466,10 @@ class Agent:
                 self.ungrab_all()
                 self.kbd.clear()
                 self.buttons.clear()
-                if self.dev:
+                dev = self.conn.dev
+                if dev:
                     try:
-                        self.dev.release_all()
+                        dev.release_all()
                     except (OSError, DeviceError):
                         pass
                 self.send_focus()
@@ -473,11 +479,11 @@ class Agent:
 
     # --- Sink for translators --------------------------------------------
     def kbd_send(self) -> None:
-        self.send(lambda: self.dev.kbd(self.kbd.report_mods(), self.kbd.report_keys()))
+        self.send(lambda d: d.kbd(self.kbd.report_mods(), self.kbd.report_keys()))
 
     def mouse_rel(self, buttons=0, dx=0, dy=0, wheel=0, pan=0) -> None:
         if self.remote:
-            self.send(lambda: self.dev.mouse_rel(buttons, dx, dy, wheel, pan))
+            self.send(lambda d: d.mouse_rel(buttons, dx, dy, wheel, pan))
 
     # --- event loop -----------------------------------------------------
     def handle(self, path: str, ev) -> None:
@@ -495,10 +501,10 @@ class Agent:
                     self.kbd_send()
                 if self.kbd.consumer_changed:
                     self.kbd.consumer_changed = False
-                    self.send(lambda: self.dev.consumer(self.kbd.report_consumer()))
+                    self.send(lambda d: d.consumer(self.kbd.report_consumer()))
                 if self.kbd.system_changed:
                     self.kbd.system_changed = False
-                    self.send(lambda: self.dev.system(self.kbd.report_system()))
+                    self.send(lambda d: d.system(self.kbd.report_system()))
             if taps == 2:
                 before = self.remote
                 self.set_remote(not self.remote)
@@ -539,15 +545,17 @@ class Agent:
         except ValueError as ex:
             print(f"送信しません: キー入力できない文字があります: {ex}", flush=True)
             return
-        if not self.ensure_device():
+        if self.conn.dev is None:
+            self.conn.kick()
+            print("ESP32 に接続していないため送りません（接続を試みています）", flush=True)
             return
         with self.lock:
             for mods, key in strokes:
-                self.send(lambda: self.dev.kbd(mods, [key]))
+                self.send(lambda d: d.kbd(mods, [key]))
                 time.sleep(TYPE_GAP_SEC)
-                self.send(lambda: self.dev.kbd(0, []))
+                self.send(lambda d: d.kbd(0, []))
                 time.sleep(TYPE_GAP_SEC)
-                if not self.dev:
+                if self.conn.dev is None:
                     return
         print("→ Enter" if not line.strip("\r") else f"→ {len(strokes)} 文字", flush=True)
 
@@ -555,17 +563,18 @@ class Agent:
         if target is None:
             target = P.FOCUS_REMOTE if self.remote else P.FOCUS_LOCAL
         self.last_focus = time.monotonic()
-        self.send(lambda: self.dev.focus(target))
+        self.send(lambda d: d.focus(target))
 
     def keepalive(self) -> None:
-        if self.remote and self.dev and time.monotonic() - self.last_sent > KEEPALIVE_SEC:
+        if self.remote and self.conn.dev and time.monotonic() - self.last_sent > KEEPALIVE_SEC:
             self.kbd_send()
-        if self.dev and time.monotonic() - self.last_focus > FOCUS_SEC:
+        if self.conn.dev and time.monotonic() - self.last_focus > FOCUS_SEC:
             self.send_focus()
 
     def run(self) -> int:
         self.start_clip()
-        self.ensure_device()
+        self.conn.start()
+        self.conn.wait_connected(1.0)  # UART ならすぐつながる（起動時の表示の順をそろえる）。BLE は待たずに進む
         self.rescan()
         if not any(kind == "keyboard" for _, kind, _ in self.inputs.values()):
             self.warn_no_keyboard()
@@ -596,15 +605,15 @@ class Agent:
                     if path in self.inputs:
                         print(f"input removed: {path}", flush=True)
                         self.forget(path)
-            if self.dev and self.dev.closed:  # 受信が止まった（外れた・切れた）。self.dev はこのスレッドで扱う
-                self.drop_device(self.dev.closed)
+            if self.dev_lost:  # 切断された（つなぎ直しは Connection が行う）
+                self.dev_lost = False
+                if self.remote:
+                    self.set_remote(False, reason="デバイス切断")
             self.keepalive()
             now = time.monotonic()
             if now >= next_scan:
                 next_scan = now + RESCAN_SEC
                 self.rescan()
-                if self.dev is None and now >= self.retry_at:
-                    self.ensure_device()
         return 0
 
     def shutdown(self) -> None:
@@ -619,13 +628,14 @@ class Agent:
                 print("終了時の同期を中断しました（次回起動時の同期で手元にそろいます）", flush=True)
         if self.clip:  # 終了時の同期（リモートでの取り出し）の後で止める
             self.clip.stop()
-        if self.dev:
+        dev = self.conn.dev
+        if dev:
             try:
-                self.dev.focus(P.FOCUS_NONE)
+                dev.focus(P.FOCUS_NONE)
                 time.sleep(0.02)
             except (OSError, DeviceError):
                 pass
-            self.dev.close()
+        self.conn.stop()
 
 
 def parse_args(argv=None) -> argparse.Namespace:

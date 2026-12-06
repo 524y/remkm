@@ -66,11 +66,8 @@ class FakeDevice:
         self.closed = True
 
 
-class FakeAgent:
-    def __init__(self, dev, clip=None):
-        self.dev = dev
-        self.args = A.parse_args([])
-        self.clip = clip
+def make_follower(tmp_path, dev, clip=None):
+    return A.StorageFollower(str(tmp_path), lambda: dev, lambda: clip)
 
 
 class FakeClip:
@@ -103,7 +100,7 @@ class FakeClip:
 
 def follower(tmp_path, dev, reply="ok", connected=True):
     clip = FakeClip(dev, reply, connected)
-    f = A.StorageFollower(FakeAgent(dev, clip), str(tmp_path))
+    f = make_follower(tmp_path, dev, clip)
     clip.follower = f
     return f, clip
 
@@ -134,7 +131,7 @@ def test_finish_local_syncs_and_hides(tmp_path):
     """リモート操作中に終了: リモートが書いた内容が手元に来て、media local で終わる。"""
     dev = FakeDevice({"from-remote.txt": b"r"}, owner=1)
     write(tmp_path, "from-local.txt", b"l")
-    f = A.StorageFollower(FakeAgent(dev), str(tmp_path))
+    f = make_follower(tmp_path, dev)
     f.finish("local")
     assert dev.media_calls == [False] and dev.owner == 0
     assert local_files(tmp_path) == {"from-remote.txt": b"r", "from-local.txt": b"l"}
@@ -144,7 +141,7 @@ def test_finish_local_syncs_and_hides(tmp_path):
 def test_finish_remote_syncs_and_shows(tmp_path):
     dev = FakeDevice({}, owner=0)
     write(tmp_path, "a.txt", b"x")
-    f = A.StorageFollower(FakeAgent(dev), str(tmp_path))
+    f = make_follower(tmp_path, dev)
     f.finish("remote")
     assert dev.media_calls == [False, True] and dev.owner == 1
     assert dev.files["a.txt"] == b"x"
@@ -152,14 +149,14 @@ def test_finish_remote_syncs_and_shows(tmp_path):
 
 def test_finish_keep_does_nothing(tmp_path):
     dev = FakeDevice({"a.txt": b"x"}, owner=1)
-    f = A.StorageFollower(FakeAgent(dev), str(tmp_path))
+    f = make_follower(tmp_path, dev)
     f.finish("keep")
     assert dev.media_calls == [] and dev.owner == 1
     assert local_files(tmp_path) == {}
 
 
 def test_finish_without_device(tmp_path):
-    f = A.StorageFollower(FakeAgent(None), str(tmp_path))
+    f = make_follower(tmp_path, None)
     f.finish("local")  # 例外にならない
     assert not f.thread.is_alive()
 
@@ -179,7 +176,7 @@ def test_finish_waits_for_running_sync(tmp_path, monkeypatch):
         return orig(storage, local, prefer, fixed)
 
     monkeypatch.setattr(S, "reconcile", slow)
-    f = A.StorageFollower(FakeAgent(dev), str(tmp_path))
+    f = make_follower(tmp_path, dev)
     f.request(True)
     assert started.wait(5)
     threading.Timer(0.1, release.set).start()
@@ -191,7 +188,7 @@ def test_finish_waits_for_running_sync(tmp_path, monkeypatch):
 def test_finish_drops_pending_switch(tmp_path):
     """終了時は未処理の切替を捨て、on_exit の向きだけを処理する。"""
     dev = FakeDevice({}, owner=0)
-    f = A.StorageFollower(FakeAgent(dev), str(tmp_path))
+    f = make_follower(tmp_path, dev)
     with f.cv:  # スレッドが拾う前に stop させる
         f.target = True
         f.stopping = True
@@ -208,7 +205,7 @@ def test_finish_reports_sync_error(tmp_path, monkeypatch):
         raise A.DeviceError("timeout")
 
     monkeypatch.setattr(S, "reconcile", boom)
-    A.StorageFollower(FakeAgent(dev), str(tmp_path)).finish("local")
+    make_follower(tmp_path, dev).finish("local")
     assert any("失敗" in m for m in msgs)
 
 
@@ -217,9 +214,9 @@ def test_shutdown_applies_on_exit(tmp_path, on_exit, owner):
     """Agent.shutdown: リモート操作中でも on_exit に従ってストレージを片付けてからデバイスを閉じる。"""
     dev = FakeDevice({"r.txt": b"r"}, owner=1)
     ag = A.Agent(A.parse_args(["--sync-dir", str(tmp_path), "--on-exit", on_exit]))
-    ag.dev = dev
+    ag.conn.attach(dev)
     ag.remote = True
-    ag.storage = A.StorageFollower(ag, str(tmp_path))
+    ag.storage = ag.new_storage()
     ag.shutdown()
     assert dev.owner == owner
     assert dev.closed and dev.focus_calls[-1] == A.P.FOCUS_NONE
@@ -311,7 +308,7 @@ def test_scripts_placed_only_with_cdc(tmp_path):
     """USB 構成が cdc なら Windows 用スクリプトをストレージに置き、手元には持ってこない。cdc でなければ消す。"""
     from remkm import winscript
     dev = FakeDevice({}, owner=0, usb_mode=2)
-    f = A.StorageFollower(FakeAgent(dev), str(tmp_path))
+    f = make_follower(tmp_path, dev)
     f._apply(True)
     for n in winscript.NAMES:
         assert dev.files[n] == winscript.load(n)

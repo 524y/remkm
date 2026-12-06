@@ -150,7 +150,8 @@ class ClipShare:
 
     get_dev: 今の Device（無ければ None）を返す関数。notify: 利用者への通知。
     on_eject_fail: リモートが EJECT_FAIL / EJECT_NONE を返したとき (理由, none) を渡して呼ぶ（None なら通知だけ）。
-    Device の受信スレッドからは on_device_event、入力のスレッドからは push / pull / connected / disconnected、
+    Device の受信スレッドからは on_device_event、接続のスレッド（Connection）からは connected / disconnected、
+    入力のスレッドからは push / pull、
     ストレージの同期スレッドからは eject を呼ぶ。
     """
 
