@@ -1023,8 +1023,7 @@ def test_link(dev: Device) -> None:
         dev.ble_pair()
         check("ble: BLE_PAIR は BLE から拒否", False)
     except DeviceError as ex:
-        # DENIED（直前に UART が使われていれば UART 優先の BUSY が先に返る）
-        check("ble: BLE_PAIR は BLE から拒否", "DENIED" in str(ex) or "BUSY" in str(ex), str(ex))
+        check("ble: BLE_PAIR は BLE から拒否", "DENIED" in str(ex), str(ex))  # v7 から UART 優先の BUSY より先
     if not glob.glob(CH343_ID_GLOB):
         return
     with Device() as uart:  # UART でフレームを送ると、その後 3 秒は BLE からの操作を受け付けない

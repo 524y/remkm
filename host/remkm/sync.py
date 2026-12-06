@@ -159,7 +159,7 @@ class DeviceStore:
     def write(self, name: str, data: bytes, mtime: float | None = None) -> None:
         self.dev.fs_write(name, data)
         v = None if mtime is None else to_fat(mtime)
-        if v is not None and (self.dev.proto_ver or 0) >= 2:
+        if v is not None:
             self.dev.fs_utime(name, v)
 
     def delete(self, name: str) -> None:

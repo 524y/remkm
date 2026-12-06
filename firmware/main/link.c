@@ -25,7 +25,8 @@ static const char *TAG = "link";
 static SemaphoreHandle_t s_tx_lock;
 static SemaphoreHandle_t s_dispatch_lock;
 static QueueHandle_t s_uart_q;
-static link_handler_t s_handler;
+static const link_cmd_t *s_cmds;
+static size_t s_ncmds;
 static uint8_t s_tx_body[FRAME_MAX_BODY];
 static uint8_t s_tx_enc[FRAME_MAX_ENCODED + 2];
 static uint8_t s_rx_body[FRAME_MAX_BODY]; /* s_dispatch_lock で保護 */
@@ -113,37 +114,57 @@ void link_ble_disconnected(void)
     }
 }
 
-/* 応答のない入力系（押下状態を送り続けるもの） */
-static bool is_input(uint8_t t)
+static const link_cmd_t *find_cmd(uint8_t type)
 {
-    return t == T_KBD || t == T_MOUSE_REL || t == T_MOUSE_ABS || t == T_CONSUMER || t == T_SYSTEM || t == T_FOCUS;
+    for (size_t i = 0; i < s_ncmds; i++) {
+        if (s_cmds[i].type == type) {
+            return &s_cmds[i];
+        }
+    }
+    return NULL;
 }
 
-/* どの経路からでも受け付け、操作先の経路を変えない要求 */
-static bool is_query(uint8_t t) { return t == T_PING || t == T_BLE_STATUS; }
-
+/* 表（link_cmd_t）に従って、経路の調停と長さの検査をしてから処理関数を呼ぶ */
 static void dispatch(link_src_t src, uint8_t type, uint8_t seq, const uint8_t *p, size_t len)
 {
     if (src == LINK_UART) {
         s_uart_seen = esp_timer_get_time();
     }
     s_cur = src;
-    if (is_query(type)) {
-        s_handler(type, seq, p, len);
+    const link_cmd_t *c = find_cmd(type);
+    if (!c) {
+        if (type < T_RESP) { /* デバイス → ホストの種別が誤って届いたときは応答しない */
+            link_resp(seq, ST_BAD_REQUEST, NULL, 0);
+        }
         return;
     }
-    if (src == LINK_BLE && link_uart_active()) { /* UART 優先 */
-        if (!is_input(type)) {
+    bool input = c->flags & LINK_CMD_INPUT;
+    if (src == LINK_BLE && (c->flags & LINK_CMD_UART_ONLY)) { /* ペアリング等は有線でつないだ手元 PC からだけ */
+        if (!input) {
+            link_resp(seq, ST_DENIED, NULL, 0);
+        }
+        return;
+    }
+    if (src == LINK_BLE && !(c->flags & LINK_CMD_ANY_LINK) && link_uart_active()) { /* UART 優先 */
+        if (!input) {
             link_resp(seq, ST_BUSY, NULL, 0);
         }
         return;
     }
-    if (src != s_active) {
+    if (len < c->min_len) {
+        if (!input) {
+            link_resp(seq, ST_BAD_REQUEST, NULL, 0);
+        }
+        return;
+    }
+    if ((c->flags & LINK_CMD_ACTIVATE) && src != s_active) {
         ESP_LOGI(TAG, "active link: %s -> %s", SRC_NAME[s_active], SRC_NAME[src]);
         s_active = src;
         usb_km_release_all(); /* 前の経路で押されたままのキーを残さない */
     }
-    s_handler(type, seq, p, len);
+    usb_km_touch(); /* キープアライブ */
+    status_led_host_seen();
+    c->fn(seq, p, len);
 }
 
 /* ログ行の重要度（ESP_LOG の先頭 1 文字）。BLE には警告以上だけ送る */
@@ -241,9 +262,10 @@ static void uart_evt_task(void *arg)
     }
 }
 
-esp_err_t link_start(int baud, link_handler_t handler)
+esp_err_t link_start(int baud, const link_cmd_t *cmds, size_t ncmds)
 {
-    s_handler = handler;
+    s_cmds = cmds;
+    s_ncmds = ncmds;
     s_tx_lock = xSemaphoreCreateMutex();
     s_dispatch_lock = xSemaphoreCreateMutex();
     uart_config_t cfg = {

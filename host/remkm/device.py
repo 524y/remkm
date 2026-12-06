@@ -90,6 +90,24 @@ class Status:
     fw_ver: str
     usb_mode: int = P.USB_KM_MSC  # P.USB_KM / USB_KM_MSC / USB_KM_MSC_CDC（v5 以前は msc_enabled から）
     cdc_dtr: bool = False         # リモートで CDC のポートが開かれている（v6 以降）
+    # 項目を足すときは既定値付きでここに足し、parse_ping の v7 以降の分岐で読む
+
+
+def parse_ping(d: bytes) -> Status:
+    """PING 応答の data を読む（docs/protocol.md の PING 応答）。
+    v7 からは fw_ver に長さが付き、項目は後ろに足していく。知らない後続の項目は読み飛ばす。"""
+    ver, mounted, leds, mode, owner = d[:5]
+    (kib,) = struct.unpack("<I", d[5:9])
+    dtr = False
+    if ver >= 7:
+        dtr, n = bool(d[9]), d[10]
+        fw = d[11:11 + n]
+        # 後ろに足した項目はここで d[11 + n:] から読む（短ければ既定値のまま）
+    elif ver == 6:  # fw_ver が末尾で長さなし
+        dtr, fw = bool(d[9]), d[10:]
+    else:  # v5 まで: usb_mode の位置は msc_enabled（0/1）、cdc_dtr なし
+        mode, fw = (P.USB_KM_MSC if mode else P.USB_KM), d[9:]
+    return Status(ver, bool(mounted), leds, mode != P.USB_KM, owner, kib, fw.decode(errors="replace"), mode, dtr)
 
 
 class FsEntry(NamedTuple):
@@ -150,7 +168,7 @@ class Device:
         self.on_disconnect = on_disconnect  # on_disconnect(理由) を受信スレッドから呼ぶ（close() では呼ばない）
         self.closed: str | None = None      # 受信が止まった理由（止まっていなければ None）
         self.leds = 0
-        self.cdc_dtr = False  # PING（v6）と EVENT_CDC_STATE で更新
+        self.cdc_dtr = False  # PING（v6 以降）と EVENT_CDC_STATE で更新
         self.proto_ver: int | None = None
         self._stop = False
         self._thread = threading.Thread(target=self._rx_loop, daemon=True)
@@ -351,17 +369,17 @@ class Device:
 
     # --- control ---------------------------------------------------------
     def ping(self) -> Status:
-        d = self.request(P.PING)
-        ver, mounted, leds, mode, owner = d[:5]
-        self.proto_ver = ver
-        (kib,) = struct.unpack("<I", d[5:9])
-        if ver >= 6:  # v6: msc_enabled → usb_mode、fw_ver の前に cdc_dtr
-            self.cdc_dtr = bool(d[9])
-            fw = d[10:]
-        else:
-            mode, fw = (P.USB_KM_MSC if mode else P.USB_KM), d[9:]
-        return Status(ver, bool(mounted), leds, mode != P.USB_KM, owner, kib, fw.decode(errors="replace"),
-                      mode, self.cdc_dtr if ver >= 6 else False)
+        st = parse_ping(self.request(P.PING))
+        self.proto_ver = st.proto_ver
+        if st.proto_ver >= 6:
+            self.cdc_dtr = st.cdc_dtr
+        return st
+
+    def _proto(self) -> int:
+        """ファームのプロトコルの版（まだ知らなければ PING で調べる）。版による違いはこのクラスの中で扱う。"""
+        if self.proto_ver is None:
+            self.ping()
+        return self.proto_ver
 
     def msc_enable(self, enable: bool) -> None:
         self.set_usb_mode(P.USB_KM_MSC if enable else P.USB_KM)
@@ -414,9 +432,7 @@ class Device:
 
     # --- files (media owner = local のときのみ) -------------------------
     def fs_list(self) -> list[FsEntry]:
-        if self.proto_ver is None:
-            self.ping()
-        if self.proto_ver < 2:  # 旧形式: size, name_len, name（1 KiB で切り詰められる）
+        if self._proto() < 2:  # 旧形式: size, name_len, name（1 KiB で切り詰められる）
             d = self.request(P.FS_LIST)
             out, i = [], 0
             while i < len(d):
@@ -438,14 +454,14 @@ class Device:
                 raise DeviceError("FS_LIST が進まない")
 
     def fs_utime(self, name: str, mtime: int) -> None:
-        """FAT の更新日時を設定する（v2 以降。mtime は FsEntry.mtime と同じ表現）。"""
+        """FAT の更新日時を設定する（mtime は FsEntry.mtime と同じ表現）。v1 のファームでは何もしない。"""
+        if self._proto() < 2:
+            return
         self.request(P.FS_UTIME, struct.pack("<I", mtime) + name.encode())
 
     @property
     def compression(self) -> bool:
-        if self.proto_ver is None:
-            self.ping()
-        return self.proto_ver >= 3
+        return self._proto() >= 3
 
     def _read_range(self, nb: bytes, buf: bytearray, start: int, end: int) -> None:
         offs = range(start, end, READ_CHUNK)

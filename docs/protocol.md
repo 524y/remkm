@@ -1,4 +1,4 @@
-# remkm プロトコル v6
+# remkm プロトコル v7
 
 ローカル PC ⇔ ESP32-S3 の通信仕様。言語非依存。経路は UART0（CH343 経由）と BLE の 2 つで、
 どちらも同じフレーム（下記）のバイト列を流す。
@@ -31,8 +31,13 @@
 
 - UART から有効なフレームを受けてから 3000 ms の間は、BLE からの要求を受け付けない
   （入力系は捨て、応答のある要求には `BUSY`）。`PING` と `BLE_STATUS` はいつでも受け付ける
-- 入力を受け付ける経路（active link）は、最後に操作系のフレームを受けた経路。経路が変わるときは全解放する
+- `BLE_PAIR` / `BLE_UNPAIR` は BLE から送ると、UART 優先の期間中かどうかに関係なく `DENIED`（v7 から。それより前は期間中なら `BUSY`）
+- 入力を受け付ける経路（active link）は、最後に入力系（KBD・MOUSE_REL・MOUSE_ABS・CONSUMER・SYSTEM・FOCUS）か
+  RELEASE_ALL を受けた経路。経路が変わるときは全解放する（v7 から。それより前は PING・BLE_STATUS 以外のすべての要求で切り替わった）
 - RESP は要求の来た経路へ返す。EVENT_*（EVENT_CDC を含む）は両方へ送る。LOG は UART へはすべて、BLE へは警告（W）とエラー（E）だけ送る
+- 知らない種別には `BAD_REQUEST`。payload が下の表より短い要求にも `BAD_REQUEST`（入力系は黙って捨てる）
+- ファームでは、種別ごとの扱い（入力系か・どの経路でも受け付けるか・UART のみか・受付先を変えるか・最小の長さ・処理関数）を
+  `main.c` の表 `CMDS` にまとめている。種別を足すときはそこに 1 行足す
 
 ## フレーミング
 
@@ -112,12 +117,16 @@ CDC_WRITE は、全部を CDC の送信バッファ（4 KiB）に入れられた
 ### PING 応答 data
 
 ```
+v7:    proto_ver:u8  usb_mounted:u8  leds:u8  usb_mode:u8  media_owner:u8  disk_kib:u32  cdc_dtr:u8
+       fw_ver_len:u8  fw_ver:utf8[fw_ver_len]  [後に足す項目...]
 v6:    proto_ver:u8  usb_mounted:u8  leds:u8  usb_mode:u8  media_owner:u8  disk_kib:u32  cdc_dtr:u8  fw_ver:utf8...
 v5 まで: proto_ver:u8  usb_mounted:u8  leds:u8  msc_enabled:u8  media_owner:u8  disk_kib:u32  fw_ver:utf8...
 ```
 
 - `usb_mode`: MSC_ENABLE の値（0/1/2）。v5 までの `msc_enabled`（0/1）と同じ位置で、0 以外ならストレージ有効
 - `cdc_dtr`: リモートで CDC のポートが開かれている（USB 構成が CDC 付きでなければ 0）。ホストは `proto_ver` で読み分ける
+- v7 から `fw_ver` に長さを付けた。**項目を足すときは `fw_ver` の後ろに足す**（前の項目の位置は変えない）。
+  ホストは知らない後続のバイトを無視し、応答が短くて無い項目は既定値とみなす。項目を足すだけなら版を上げなくてよい
 
 ### FS_LIST 応答 data
 
@@ -130,7 +139,9 @@ more:u8  { size:u32  mtime:u32  name_len:u8  name:utf8 }...
   2 秒単位。ホストは自分のタイムゾーンで実時刻と変換する（リモート PC も同じタイムゾーンである前提）
 - v1 との違い: FS_LIST の `more` と `mtime`、FS_UTIME を追加（v2）、FS_WRITE_Z / FS_READ_Z を追加（v3）、FOCUS を追加（v4）、
   BLE 経路と BLE_PAIR / BLE_UNPAIR / BLE_STATUS、status DENIED を追加（v5）、
-  CDC（MSC_ENABLE の 2、CDC_WRITE / EVENT_CDC / EVENT_CDC_STATE、status NOT_OPEN、PING の usb_mode / cdc_dtr）を追加（v6）
+  CDC（MSC_ENABLE の 2、CDC_WRITE / EVENT_CDC / EVENT_CDC_STATE、status NOT_OPEN、PING の usb_mode / cdc_dtr）を追加（v6）、
+  PING の fw_ver に長さを付けて後ろに項目を足せる形に・受付先を切り替える要求を入力系と RELEASE_ALL に限定・
+  BLE からの BLE_PAIR / BLE_UNPAIR は常に DENIED（v7）
 
 ### BLE_STATUS 応答 data
 

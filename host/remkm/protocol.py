@@ -1,10 +1,10 @@
-"""remkm シリアルプロトコル v6（docs/protocol.md）のエンコード・デコード。"""
+"""remkm シリアルプロトコル v7（docs/protocol.md）のエンコード・デコード。"""
 
 from __future__ import annotations
 
 import struct
 
-PROTO_VERSION = 6  # firmware/main/proto.h の PROTO_VERSION と同じ
+PROTO_VERSION = 7  # firmware/main/proto.h の PROTO_VERSION と同じ
 
 # host -> device
 KBD = 0x01

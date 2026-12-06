@@ -53,3 +53,17 @@ def test_constants_match_firmware():
                 and 0x01 <= v <= 0xFF and k not in ("MAX_PAYLOAD", "PROTO_VERSION") and not k.startswith(("ST_", "USB_", "FOCUS_", "LINK_"))}
     assert set(py_types) <= set(types), set(py_types) - set(types)
     assert {v: k for k, v in status.items()} == P.STATUS_NAMES
+
+
+def test_firmware_command_table_covers_host_types():
+    """ホスト → デバイスの種別は、どれもファームの表（main.c の CMDS）に 1 行ずつある。"""
+    import pathlib
+    import re
+    src = (pathlib.Path(__file__).resolve().parents[2] / "firmware/main/main.c").read_text()
+    table = src[src.index("static const link_cmd_t CMDS[]"):]
+    table = table[:table.index("};")]
+    rows = re.findall(r"\{T_(\w+),", table)
+    assert len(rows) == len(set(rows))
+    h = (pathlib.Path(__file__).resolve().parents[2] / "firmware/main/proto.h").read_text()
+    host_to_dev = {k for k, v in re.findall(r"\bT_(\w+) = (0x[0-9A-Fa-f]+)", h) if int(v, 16) < P.RESP}
+    assert set(rows) == host_to_dev
