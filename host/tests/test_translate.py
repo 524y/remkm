@@ -99,7 +99,14 @@ def test_touchpad_click_two_finger_is_right():
 def test_hotkey_double_tap():
     h = HotkeyDetector(e.KEY_RIGHTCTRL, window=0.4)
     seq = [(1, 0.0), (0, 0.1), (1, 0.2), (0, 0.3)]
-    assert [h.feed(e.KEY_RIGHTCTRL, v, t) for v, t in seq] == [False, False, False, True]
+    assert [h.feed(e.KEY_RIGHTCTRL, v, t) for v, t in seq] == [0, 0, 0, 2]
+    # 3 回目は続けて 3、4 回目は新しい 1 回目（4・5 回目でまたダブルタップ）
+    seq = [(1, 0.4), (0, 0.5), (1, 0.6), (0, 0.7), (1, 0.8), (0, 0.9)]
+    assert [h.feed(e.KEY_RIGHTCTRL, v, t) for v, t in seq] == [0, 3, 0, 0, 0, 2]
+    # ダブルタップの後、間が空いた 3 回目は数えない
+    h = HotkeyDetector(e.KEY_RIGHTCTRL, window=0.4)
+    seq = [(1, 0.0), (0, 0.1), (1, 0.2), (0, 0.3), (1, 1.5), (0, 1.6)]
+    assert [h.feed(e.KEY_RIGHTCTRL, v, t) for v, t in seq] == [0, 0, 0, 2, 0, 0]
     # 間に他キー → 無効
     h = HotkeyDetector(e.KEY_RIGHTCTRL)
     for v, t in [(1, 0.0), (0, 0.1)]:

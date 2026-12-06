@@ -693,7 +693,12 @@ def test_agent_clip(dev: Device) -> None:
     # --- manual ---
     board = MemBoard("手元のテキスト\n2 行目")
     ag = start("manual", board)
-    ag.inputs["kbd"] = (None, "keyboard", None)
+
+    class NoInput:  # 掴む・放すだけの入力デバイスの代わり
+        def grab(self): pass
+        def ungrab(self): pass
+        def close(self): pass
+    ag.inputs["kbd"] = (NoInput(), "keyboard", None)
     script = None
     try:
         notes.clear()
@@ -714,6 +719,25 @@ def test_agent_clip(dev: Device) -> None:
                         (e.KEY_RIGHTALT, 0), (e.KEY_RIGHTCTRL, 0)):
             key(ag, code, v)
         check("manual: pull (hotkey)", wait_for(lambda: board.text == "リモートのテキスト\n日本語"), repr(board.text))
+        # 右 Ctrl 3 回: 切り替えて、今まで操作していた側のクリップボードを持っていく
+        # （リモートへ移ると 3 回目の右 Ctrl がリモートへ送られる。main で ESP32 のキーボードを掴んでいる）
+        t = [10.0]
+
+        def tap3():
+            for _ in range(3):
+                for v in (1, 0):
+                    t[0] += 0.05
+                    ag.handle("kbd", InputEvent(int(t[0]), int(t[0] % 1 * 1e6), e.EV_KEY, e.KEY_RIGHTCTRL, v))
+        board.text = "持っていく（手元）"
+        tap3()
+        check("triple tap: to remote + push", ag.remote and wait_for(lambda: script.text == "持っていく（手元）"),
+              repr(script.text))
+        script.text = "持っていく（リモート）"
+        tap3()
+        check("triple tap: to local + pull", not ag.remote and wait_for(lambda: board.text == "持っていく（リモート）"),
+              repr(board.text))
+        script.text = "リモートのテキスト\n日本語"
+        board.text = "リモートのテキスト\n日本語"
         # 頼んでいない CLIP は入れない
         script.send(C.encode_clip("unsolicited"))
         time.sleep(0.5)

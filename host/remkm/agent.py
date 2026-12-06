@@ -19,7 +19,8 @@ ESP32 は起動直後 media local（リモートからはドライブが見え�
 keep（同期せず今の状態のまま）。SIGKILL・切断などで終了処理が動かなかった場合は、次回起動時の同期で手元に来る
 
 USB 構成が cdc（remkm.cli msc cdc）なら、リモートで動くスクリプトとクリップボードのテキストを共有する（--clip）:
-  manual（既定）: ホットキーのときだけ。右 Ctrl＋右 Alt＋C で手元 → リモート、右 Ctrl＋右 Alt＋V でリモート → 手元
+  manual（既定）: ホットキーのときだけ。切替のダブルタップに続けてもう 1 回タップ（3 回）すると、今まで操作していた側の
+    クリップボードを切り替え先へ持っていく。切り替えずに送るときは 右 Ctrl＋右 Alt＋C（手元 → リモート）/ V（リモート → 手元）
   auto: どちらかでコピーすると相手にも入る（パスワードマネージャーからのコピーは送らない） / off: 使わない
 """
 
@@ -194,6 +195,7 @@ class Agent:
         self.stdin_dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self.stdin_buf = ""
         self.clip: ClipShare | None = None
+        self.switched = False  # 直前のダブルタップで切り替えられた（3 回目のタップでクリップボードを持っていく）
         self.clip_keys: ComboDetector | None = None
         if args.clip != "off":
             self.clip_keys = ComboDetector({"push": parse_combo(args.clip_push_key),
@@ -211,8 +213,8 @@ class Agent:
             return
         log = (lambda m: print(m, flush=True)) if self.args.verbose else None
         self.clip = ClipShare(self.args.clip, board, lambda: self.dev, notify, log)
-        print(f"clipboard: {self.args.clip}（{board.name}）手元 → リモート {self.args.clip_push_key}、"
-              f"リモート → 手元 {self.args.clip_pull_key}", flush=True)
+        print(f"clipboard: {self.args.clip}（{board.name}）{self.args.hotkey} を 3 回タップで切替＋クリップボードを持っていく。"
+              f"切り替えずに 手元 → リモート {self.args.clip_push_key}、リモート → 手元 {self.args.clip_pull_key}", flush=True)
 
     # --- device ---------------------------------------------------------
     def ensure_device(self) -> bool:
@@ -386,7 +388,7 @@ class Agent:
     def handle(self, path: str, ev) -> None:
         d, kind, tr = self.inputs[path]
         if kind == "keyboard" and ev.type == e.EV_KEY:
-            toggled = self.hotkey.feed(ev.code, ev.value, ev.timestamp())
+            taps = self.hotkey.feed(ev.code, ev.value, ev.timestamp())
             if self.clip_keys:
                 combo = self.clip_keys.feed(ev.code, ev.value)
                 if combo and self.clip:
@@ -402,8 +404,13 @@ class Agent:
                 if self.kbd.system_changed:
                     self.kbd.system_changed = False
                     self.send(lambda: self.dev.system(self.kbd.report_system()))
-            if toggled:
+            if taps == 2:
+                before = self.remote
                 self.set_remote(not self.remote)
+                self.switched = self.remote != before
+            elif taps == 3 and self.switched and self.clip:
+                # ダブルタップに続けてもう 1 回: 今まで操作していた側のクリップボードを切り替え先へ持っていく
+                (self.clip.push if self.remote else self.clip.pull)()
             return
         if self.remote and tr is not None:
             tr.handle(ev)
@@ -527,7 +534,7 @@ class Agent:
 def parse_args(argv=None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(prog="remkm-agent")
     ap.add_argument("--port", help="シリアルポート / ble / ble:AA:BB:CC:DD:EE:FF（省略時は COM 優先、なければ BLE）")
-    ap.add_argument("--hotkey", default="rightctrl", help="ダブルタップで切替えるキー（evdev 名, 例: rightctrl, scrolllock）")
+    ap.add_argument("--hotkey", default="rightctrl", help="ダブルタップで切替えるキー（evdev 名, 例: rightctrl, scrolllock）。3 回タップで切替＋クリップボードを持っていく")
     ap.add_argument("--hotkey-window", type=float, default=0.4)
     ap.add_argument("--remote-os", choices=sorted(keymap.SPECIAL_COMBOS), default="native",
                     help="マイクミュート/表示切替キーの送り方: windows=Win+Alt+K/Win+P, linux=F20/Super+P, "

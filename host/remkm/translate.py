@@ -292,35 +292,42 @@ class SharedButtons:
 
 
 class HotkeyDetector:
-    """指定キーの「ダブルタップ」（他キーを挟まない 2 回の押下→離し）を検出する。"""
+    """指定キーの連続タップ（他キーを挟まない押下→離し）を数える。
+
+    feed() は 2 回目と 3 回目のタップで回数（2 / 3）を返し、それ以外は 0。2 回目で決めるので、ダブルタップは待たずに使える。
+    3 回目は「ダブルタップに続けてもう 1 回」として扱う（4 回目は新しい 1 回目）。タップの間隔は window の 2 倍まで。
+    """
 
     def __init__(self, code: int, window: float = 0.4):
         self.code, self.window = code, window
         self._taps: list[float] = []
         self._down_at: float | None = None
 
-    def feed(self, code: int, value: int, t: float) -> bool:
+    def feed(self, code: int, value: int, t: float) -> int:
         if value == 2:
-            return False
+            return 0
         if code != self.code:
             if value == 1:
                 self._taps.clear()
                 self._down_at = None
-            return False
+            return 0
         if value == 1:
             self._down_at = t
-            return False
+            return 0
         # release
         if self._down_at is None or t - self._down_at > self.window:
             self._taps.clear()
             self._down_at = None
-            return False
+            return 0
         self._down_at = None
-        self._taps = [x for x in self._taps if t - x <= self.window * 2] + [t]
-        if len(self._taps) >= 2:
+        if self._taps and t - self._taps[-1] > self.window * 2:
             self._taps.clear()
-            return True
-        return False
+        self._taps.append(t)
+        n = len(self._taps)
+        if n >= 3:
+            self._taps.clear()
+            return 3
+        return n if n == 2 else 0
 
 
 def line_to_strokes(line: str, layout: str) -> list[tuple[int, int]]:
