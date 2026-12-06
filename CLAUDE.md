@@ -59,6 +59,7 @@ cd host && ../.venv/bin/python -m remkm.cli ping
 - evdev を後からまとめて読むとカーネルのバッファがあふれて取りこぼす。送信と並行して別スレッドで読む（e2e.py の `Collector`）
 - 変換ロジックは `translate.py` に置き、`test_translate.py` で単体テストする。クリップボードのメッセージ・状態は `clip.py`（`test_clip.py`）
 - E2E は利用者のクリップボードを触らない（`e2e.py` の `MemBoard`）。リモートのスクリプトは `FakeScript` が CDC の ttyACM 側で代わりをする
+  （`EJECT` には udisks の `Drive.Eject` でこの PC から本当に取り出す。`udisksctl power-off` は使わない）
 - BLE に関わる変更は E2E を UART と BLE の両方で回す
 - BLE のセキュリティ方針（変えるときはユーザーに確認）: ペアリングは UART 経由のみ・パスキーは UART で渡す・
   ボンド 1 台・暗号化は BLE 任せ（フラッシュ暗号化はしない）。盗難時は手元 PC 側の unpair で失効させる

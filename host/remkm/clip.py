@@ -7,12 +7,12 @@
   CLIP <sum> [<b64>] 両方   クリップボードのテキスト（改行は LF）。sum は UTF-8 の SHA-256 の先頭 16 桁（小文字の 16 進）。
                             CDC が化けることがあるので（docs/TODO.md）、合わなければ捨てる。b64 が無ければテキストなし
   GET               手元 →  リモートのクリップボードを CLIP で送ってほしい（manual のホットキー）
-  EJECT             手元 →  ストレージを取り出してほしい（手順 5）
-  EJECT_FAIL <理由> → 手元  取り出せなかった
+  EJECT             手元 →  ストレージを取り出してほしい（ローカルへ戻る前。取り出せば ESP32 が EVENT_MEDIA を送る）
+  EJECT_FAIL <理由> → 手元  取り出せなかった（ファイルを開いている等）
   PING / PONG       両方    生存確認
 
 ClipSession は I/O をしない。入力（接続・受信・ホットキー・手元の変化）を受けて、
-やること（Send / SetLocal / Notify）のリストを返す。呼び出し側（clipboard.ClipShare）が実行する。
+やること（Send / SetLocal / Notify / EjectFailed）のリストを返す。呼び出し側（clipboard.ClipShare）が実行する。
 """
 
 from __future__ import annotations
@@ -131,6 +131,11 @@ class SetLocal:
 
 
 @dataclass(frozen=True)
+class EjectFailed:
+    reason: str
+
+
+@dataclass(frozen=True)
 class Notify:
     msg: str
     quiet: bool = False  # True: 詳細表示（-v）のときだけ出す
@@ -204,6 +209,10 @@ class ClipSession:
         self.last = text_hash(text)
         return [Send(line), Notify(done, quiet=quiet)]
 
+    def eject(self) -> list:
+        """ストレージの取り出しを頼む。スクリプトが接続していなければ何もしない（[]）。"""
+        return [Send(encode("EJECT"))] if self.connected else []
+
     def tick(self, now: float) -> list:
         if self.get_deadline is not None and now > self.get_deadline:
             self.get_deadline = None
@@ -234,7 +243,7 @@ class ClipSession:
         if cmd == "CLIP":
             return self._clip(arg, now)
         if cmd == "EJECT_FAIL":
-            return [Notify(f"リモートでストレージを取り出せませんでした: {arg}")]
+            return [EjectFailed(arg or "理由不明")]
         return []  # PONG・知らないメッセージ
 
     def _clip(self, arg: str, now: float) -> list:

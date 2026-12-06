@@ -149,15 +149,18 @@ class ClipShare:
     """リモートのスクリプトとクリップボードをやり取りする（別スレッド。入力の処理を止めない）。
 
     get_dev: 今の Device（無ければ None）を返す関数。notify: 利用者への通知。
-    Device の受信スレッドからは on_device_event、入力のスレッドからは push / pull / connected / disconnected を呼ぶ。
+    on_eject_fail: リモートが EJECT_FAIL を返したとき理由を渡して呼ぶ（None なら通知だけ）。
+    Device の受信スレッドからは on_device_event、入力のスレッドからは push / pull / connected / disconnected、
+    ストレージの同期スレッドからは eject を呼ぶ。
     """
 
-    def __init__(self, mode: str, board, get_dev, notify, log=None):
+    def __init__(self, mode: str, board, get_dev, notify, log=None, on_eject_fail=None):
         self.session = C.ClipSession(mode)
         self.board = board
         self.get_dev = get_dev
         self.notify = notify
         self.log = log  # 詳細表示（-v）。None なら quiet な通知は出さない
+        self.on_eject_fail = on_eject_fail
         self.q: queue.Queue = queue.Queue()
         self.stopping = False
         self.watcher = None
@@ -191,6 +194,17 @@ class ClipShare:
     def pull(self) -> None:
         self.q.put(("pull",))
 
+    def eject(self, timeout: float = 10.0) -> bool:
+        """リモートのスクリプトにストレージの取り出しを頼む（送り終わるまで待つ）。送れたら True。
+
+        スクリプトが接続していない・送れなかったときは False（呼び出し側は取り出しを待たない）。
+        """
+        if self.stopping or not self.session.connected:
+            return False
+        box = {"done": threading.Event(), "sent": False}
+        self.q.put(("eject", box))
+        return box["done"].wait(timeout) and box["sent"]
+
     def wait_idle(self, timeout: float = 10.0) -> bool:
         """キューが空になるまで待つ（テスト用）。"""
         end = time.monotonic() + timeout
@@ -216,10 +230,16 @@ class ClipShare:
                 self._do(self.session.tick(time.monotonic()))
                 continue
             try:
-                self._do(self._handle(item))
+                if item[0] == "eject":
+                    actions = self.session.eject()
+                    item[1]["sent"] = bool(actions) and self._do(actions)
+                else:
+                    self._do(self._handle(item))
             except Exception as ex:  # noqa: BLE001
                 self.notify(f"クリップボード: エラー: {ex}")
             finally:
+                if item[0] == "eject":
+                    item[1]["done"].set()
                 self.q.task_done()
 
     def _handle(self, item) -> list:
@@ -243,7 +263,8 @@ class ClipShare:
             return s.local_changed(self.board.get(), types)
         return s.tick(now)
 
-    def _do(self, actions: list) -> None:
+    def _do(self, actions: list) -> bool:
+        """actions を実行する。送れずに途中でやめたら False。"""
         for a in actions:
             if isinstance(a, C.Send):
                 dev = self.get_dev()
@@ -257,17 +278,23 @@ class ClipShare:
                         self.notify("クリップボード: リモートのスクリプトが接続していません")
                     else:
                         self.notify(f"クリップボード: 送れませんでした: {ex}")
-                    return
+                    return False
                 except OSError as ex:
                     self.notify(f"クリップボード: 送れませんでした: {ex}")
-                    return
+                    return False
             elif isinstance(a, C.SetLocal):
                 try:
                     self.board.set(a.text)
                 except OSError as ex:
                     self.notify(f"クリップボード: 手元に設定できませんでした: {ex}")
+            elif isinstance(a, C.EjectFailed):
+                if self.on_eject_fail:
+                    self.on_eject_fail(a.reason)
+                else:
+                    self.notify(f"リモートでストレージを取り出せませんでした: {a.reason}")
             elif isinstance(a, C.Notify):
                 if not a.quiet:
                     self.notify(a.msg)
                 elif self.log:
                     self.log(a.msg)
+        return True

@@ -2,6 +2,8 @@
 
 import os
 import threading
+import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -50,6 +52,9 @@ class FakeDevice:
         self._local()
         del self.files[name]
 
+    def ping(self):
+        return SimpleNamespace(media_owner=self.owner)
+
     def focus(self, target):
         self.focus_calls.append(target)
 
@@ -61,9 +66,40 @@ class FakeDevice:
 
 
 class FakeAgent:
-    def __init__(self, dev):
+    def __init__(self, dev, clip=None):
         self.dev = dev
         self.args = A.parse_args([])
+        self.clip = clip
+
+
+class FakeClip:
+    """ClipShare の代わり（リモートのスクリプト）。reply: ok=取り出す（EVENT_MEDIA）/ fail=EJECT_FAIL / none=応答なし"""
+
+    def __init__(self, dev, reply="ok", connected=True):
+        self.dev = dev
+        self.reply = reply
+        self.session = SimpleNamespace(connected=connected)
+        self.follower = None
+        self.ejects = 0
+
+    def eject(self):
+        self.ejects += 1
+        f = self.follower
+        if self.reply == "ok":
+            def done():
+                self.dev.owner = 0
+                f.on_media(0)
+            threading.Timer(0.05, done).start()
+        elif self.reply == "fail":
+            threading.Timer(0.05, lambda: f.on_eject_fail("file is open")).start()
+        return True
+
+
+def follower(tmp_path, dev, reply="ok", connected=True):
+    clip = FakeClip(dev, reply, connected)
+    f = A.StorageFollower(FakeAgent(dev, clip), str(tmp_path))
+    clip.follower = f
+    return f, clip
 
 
 @pytest.fixture(autouse=True)
@@ -182,3 +218,68 @@ def test_shutdown_applies_on_exit(tmp_path, on_exit, owner):
     assert dev.owner == owner
     assert dev.closed and dev.focus_calls[-1] == A.P.FOCUS_NONE
     assert ("r.txt" in local_files(tmp_path)) == (on_exit != "keep")
+
+
+def test_eject_before_local(tmp_path):
+    """リモートに見せている状態でローカルへ戻る: スクリプトに取り出してもらってから同期する。"""
+    dev = FakeDevice({"r.txt": b"r"}, owner=1)
+    f, clip = follower(tmp_path, dev, "ok")
+    f.finish("local")
+    assert clip.ejects == 1 and dev.media_calls == [False] and dev.owner == 0
+    assert local_files(tmp_path) == {"r.txt": b"r"}
+
+
+def test_eject_not_needed(tmp_path):
+    """すでに local・スクリプト未接続なら取り出しを頼まない。"""
+    dev = FakeDevice({}, owner=0)
+    f, clip = follower(tmp_path, dev)
+    f.finish("local")
+    assert clip.ejects == 0
+    dev = FakeDevice({}, owner=1)
+    f, clip = follower(tmp_path, dev, connected=False)
+    f.finish("local")
+    assert clip.ejects == 0 and dev.owner == 0
+
+
+def test_eject_fail_keeps_remote(tmp_path, monkeypatch):
+    """EJECT_FAIL: リモートに見せたまま同期しない。次にリモートへ移るときも触らない。"""
+    msgs = []
+    monkeypatch.setattr(A, "notify", msgs.append)
+    dev = FakeDevice({"r.txt": b"r"}, owner=1)
+    f, clip = follower(tmp_path, dev, "fail")
+    f._apply(False)
+    assert dev.media_calls == [] and dev.owner == 1 and f.held
+    assert any("file is open" in m for m in msgs)
+    assert local_files(tmp_path) == {}
+    f._apply(True)  # リモートへ戻る: media を切り替えない
+    assert dev.media_calls == [] and not f.held
+    clip.reply = "ok"  # ファイルを閉じてから切り替え直す
+    f._apply(False)
+    assert dev.owner == 0 and local_files(tmp_path) == {"r.txt": b"r"}
+    f.stop()
+
+
+def test_eject_timeout_forces(tmp_path, monkeypatch):
+    """スクリプトが応答しなければ、通知して今までどおり強制的に local にする。"""
+    msgs = []
+    monkeypatch.setattr(A, "notify", msgs.append)
+    monkeypatch.setattr(A, "EJECT_TIMEOUT", 0.2)
+    dev = FakeDevice({"r.txt": b"r"}, owner=1)
+    f, clip = follower(tmp_path, dev, "none")
+    f.finish("local")
+    assert clip.ejects == 1 and dev.owner == 0 and any("応答しない" in m for m in msgs)
+    assert local_files(tmp_path) == {"r.txt": b"r"}
+
+
+def test_eject_aborted_by_switch_back(tmp_path, monkeypatch):
+    """取り出しを待つ間にリモートへの切替が来たら、待つのをやめて次の切替に任せる。"""
+    monkeypatch.setattr(A, "EJECT_TIMEOUT", 5)
+    dev = FakeDevice({}, owner=1)
+    f, clip = follower(tmp_path, dev, "none")
+    threading.Timer(0.1, lambda: f.request(True)).start()
+    f.request(False)
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline and not (clip.ejects and dev.media_calls[-1:] == [True]):
+        time.sleep(0.02)
+    assert clip.ejects == 1 and dev.media_calls == [False, True] and dev.owner == 1
+    f.stop()

@@ -17,6 +17,9 @@
 ESP32 は起動直後 media local（リモートからはドライブが見えない）。手元アプリの同期が済んでから見せる。
 終了時は最終同期してから --on-exit に従う: local（既定。リモートからは見えなくなる）/ remote（見せたまま）/
 keep（同期せず今の状態のまま）。SIGKILL・切断などで終了処理が動かなかった場合は、次回起動時の同期で手元に来る
+リモートのスクリプトが接続していれば、ローカルへ戻る（終了時の local も）前にリモートで取り出してもらう（EJECT）。
+Windows のキャッシュに残った書き込みを確定させてから ESP32 側で使うため。取り出せなかった（ファイルを開いている等）ときは
+ストレージをリモートに見せたまま同期しない。応答がなければ今までどおり強制的に local にする
 
 USB 構成が cdc（remkm.cli msc cdc）なら、リモートで動くスクリプトとクリップボードのテキストを共有する（--clip）:
   manual（既定）: ホットキーのときだけ。切替のダブルタップに続けてもう 1 回タップ（3 回）すると、今まで操作していた側の
@@ -57,6 +60,7 @@ RESCAN_SEC = 2.0
 RECONNECT_SEC = 10.0  # 接続できなかったときの再試行間隔（BLE の接続待ちで入力の処理が止まるため）
 TYPE_GAP_SEC = 0.008  # 端末からの文字入力: 押下・解放の間隔
 ON_EXIT_CHOICES = ("local", "remote", "keep")  # 終了時のストレージ（--on-exit）
+EJECT_TIMEOUT = 10.0  # リモートのスクリプトに取り出しを頼んでから、ESP32 が local になるのを待つ時間
 
 
 def classify(dev: evdev.InputDevice) -> str | None:
@@ -87,6 +91,9 @@ class StorageFollower:
     """ストレージをキーボードの操作先に合わせて切り替え、手元ディレクトリと同期する（別スレッド）。
 
     切替が続いても最新の向きだけを処理する。同期中もキー入力は通常どおり送れる。
+
+    ローカルへ戻るとき、リモートでストレージが見えていてスクリプトが接続していれば、先に取り出してもらう（_eject）。
+    取り出せなければ（EJECT_FAIL）リモートに見せたままにし（held）、次にリモートへ移るときも触らない。
     """
 
     def __init__(self, agent: "Agent", directory: str):
@@ -96,6 +103,11 @@ class StorageFollower:
         self.cv = threading.Condition()
         self.busy = False
         self.stopping = False
+        self.media_owner: int | None = None  # EVENT_MEDIA で知った media（取り出しの完了待ち用）
+        self.ejecting = False
+        self.eject_fail: str | None = None
+        self.held = False  # 取り出せなかったのでリモートに見せたままにしている
+        self.last_eject: str | None = None  # 直前の _eject の結果（確認用）
         self.thread = threading.Thread(target=self._loop, daemon=True)
         self.thread.start()
 
@@ -103,6 +115,21 @@ class StorageFollower:
         with self.cv:
             self.target = remote
             self.cv.notify_all()
+
+    def on_media(self, owner: int) -> None:
+        """EVENT_MEDIA（Device の受信スレッドから）。"""
+        with self.cv:
+            self.media_owner = owner
+            self.cv.notify_all()
+
+    def on_eject_fail(self, reason: str) -> None:
+        """リモートのスクリプトが EJECT_FAIL を返した（ClipShare のスレッドから）。"""
+        with self.cv:
+            if self.ejecting:
+                self.eject_fail = reason
+                self.cv.notify_all()
+                return
+        notify(f"リモートでストレージを取り出せませんでした: {reason}")
 
     def stop(self, timeout: float = 60.0) -> bool:
         """同期スレッドを止める（実行中の同期は終わるまで待つ。未処理の切替は捨てる）。止まれば True。"""
@@ -152,10 +179,60 @@ class StorageFollower:
                 with self.cv:
                     self.busy = False
 
+    def _eject(self, dev) -> str:
+        """リモートで取り出してもらう。ok / fail（EJECT_FAIL）/ timeout / skip（頼めない・不要）/ abort（逆向きの切替が来た）"""
+        clip = self.agent.clip
+        if clip is None or not clip.session.connected or dev.ping().media_owner != 1:
+            return "skip"
+        with self.cv:
+            self.media_owner = 1
+            self.eject_fail = None
+            self.ejecting = True
+        try:
+            if not clip.eject():
+                return "skip"
+            end = time.monotonic() + EJECT_TIMEOUT
+            with self.cv:
+                while True:
+                    if self.media_owner == 0:
+                        return "ok"
+                    if self.eject_fail is not None:
+                        return "fail"
+                    if self.target is True:
+                        return "abort"
+                    left = end - time.monotonic()
+                    if left <= 0:
+                        break
+                    self.cv.wait(min(left, 0.5))
+            return "ok" if dev.ping().media_owner == 0 else "timeout"  # EVENT_MEDIA を取りこぼした場合
+        finally:
+            with self.cv:
+                self.ejecting = False
+
     def _apply(self, remote: bool) -> None:
         dev = self.agent.dev
         if dev is None:
             return
+        if remote and self.held:
+            self.held = False
+            if dev.ping().media_owner == 1:
+                print("storage: 取り出せなかったストレージはリモートに見せたままです（同期しません）", flush=True)
+                return
+        if not remote:
+            t = time.monotonic()
+            r = self.last_eject = self._eject(dev)
+            if r == "abort":
+                return
+            if r == "fail":
+                self.held = True
+                notify(f"リモートでストレージを取り出せませんでした: {self.eject_fail}。"
+                       "リモートに見せたままにし、同期しません（ファイルを閉じてから切り替え直してください）")
+                return
+            self.held = False
+            if r == "timeout":
+                notify("リモートのスクリプトが取り出しに応答しないため、ストレージを強制的に切り替えます")
+            elif r == "ok" and self.agent.args.verbose:
+                print(f"storage: リモートで取り出しました {time.monotonic() - t:.1f}s", flush=True)
         t0 = time.monotonic()
         dev.media(False)  # remote 中は FS を触れない。リモート側からは「メディアなし」になる
         res = sync.reconcile(sync.DeviceStore(dev), sync.LocalStore(self.directory),
@@ -212,7 +289,7 @@ class Agent:
             self.clip_keys = None
             return
         log = (lambda m: print(m, flush=True)) if self.args.verbose else None
-        self.clip = ClipShare(self.args.clip, board, lambda: self.dev, notify, log)
+        self.clip = ClipShare(self.args.clip, board, lambda: self.dev, notify, log, on_eject_fail=self.on_eject_fail)
         print(f"clipboard: {self.args.clip}（{board.name}）{self.args.hotkey} を 3 回タップで切替＋クリップボードを持っていく。"
               f"切り替えずに 手元 → リモート {self.args.clip_push_key}、リモート → 手元 {self.args.clip_pull_key}", flush=True)
 
@@ -265,10 +342,18 @@ class Agent:
         if self.remote:
             self.set_remote(False, reason="デバイス切断")
 
+    def on_eject_fail(self, reason: str) -> None:
+        if self.storage:
+            self.storage.on_eject_fail(reason)
+        else:
+            notify(f"リモートでストレージを取り出せませんでした: {reason}")
+
     def on_device_event(self, ftype: int, payload: bytes) -> None:
         if ftype == P.EVENT_USB and len(payload) >= 2 and self.args.verbose:
             print(f"remote usb: mounted={payload[0]} suspended={payload[1]}")
         elif ftype == P.EVENT_MEDIA and payload:
+            if self.storage:
+                self.storage.on_media(payload[0])
             notify("ストレージ: " + ("リモート PC に提示中" if payload[0] else "ローカル側（ESP32）で使用中"))
         elif ftype in (P.EVENT_CDC, P.EVENT_CDC_STATE) and self.clip:
             self.clip.on_device_event(ftype, payload)
@@ -512,8 +597,6 @@ class Agent:
 
     def shutdown(self) -> None:
         self.stop = True
-        if self.clip:
-            self.clip.stop()
         if self.remote:
             self.set_remote(False, reason="終了")  # 入力の独占を先に解く（同期を待つ間も手元で使えるように）
         self.ungrab_all()
@@ -522,6 +605,8 @@ class Agent:
                 self.storage.finish(self.args.on_exit)
             except KeyboardInterrupt:
                 print("終了時の同期を中断しました（次回起動時の同期で手元にそろいます）", flush=True)
+        if self.clip:  # 終了時の同期（リモートでの取り出し）の後で止める
+            self.clip.stop()
         if self.dev:
             try:
                 self.dev.focus(P.FOCUS_NONE)

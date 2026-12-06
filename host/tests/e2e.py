@@ -612,16 +612,50 @@ class MemBoard:
         return W()
 
 
+MSC_ID_GLOB = "/dev/disk/by-id/usb-TinyUSB_*_Storage_*"
+
+
+def msc_disk() -> str | None:
+    """リモート（この PC）から見た ESP32 のストレージのブロックデバイス（/dev/sdX）。"""
+    found = glob.glob(MSC_ID_GLOB)
+    return os.path.realpath(found[0]) if len(found) == 1 else None
+
+
+def msc_size() -> int:
+    disk = msc_disk()
+    try:
+        with open(f"/sys/class/block/{os.path.basename(disk)}/size") as f:
+            return int(f.read())
+    except (OSError, TypeError, ValueError):
+        return 0
+
+
+def udisks_eject() -> str | None:
+    """リモート側の「取り出し」（udisks の Drive.Eject → SCSI START STOP UNIT）。失敗なら理由。"""
+    disk = msc_disk()
+    if disk is None:
+        return "disk not found"
+    r = subprocess.run(["udisksctl", "info", "-b", disk], capture_output=True, text=True)
+    drive = next((ln.split(":", 1)[1].strip().strip("'") for ln in r.stdout.splitlines()
+                  if ln.strip().startswith("Drive:")), None)
+    if not drive or drive == "/":
+        return "drive not found"
+    r = subprocess.run(["gdbus", "call", "--system", "--dest", "org.freedesktop.UDisks2", "--object-path", drive,
+                        "--method", "org.freedesktop.UDisks2.Drive.Eject", "{}"], capture_output=True, text=True)
+    return None if r.returncode == 0 else (r.stderr.strip() or "eject failed")[:200]
+
+
 class FakeScript:
     """リモートのスクリプト（clip.ps1）の代わり: CDC の tty で行を読み書きする。GET には今の text を CLIP で返す。"""
 
-    def __init__(self, path: str, text: str = "", auto: bool = False):
+    def __init__(self, path: str, text: str = "", auto: bool = False, eject_fail: str | None = None):
         import serial
         from remkm import clip as C
         self.C = C
         self.tty = serial.Serial(path, timeout=0.05)  # 開くと DTR=1
         self.text = text
         self.auto = auto
+        self.eject_fail = eject_fail  # EJECT に EJECT_FAIL で答える（None なら udisks で本当に取り出す）
         self.msgs: list[tuple[str, str]] = []
         self.reader = C.LineReader()
         self.stop = False
@@ -642,6 +676,10 @@ class FakeScript:
                     self.send(self.C.encode_clip(self.text))
                 elif cmd == "CLIP":
                     self.text = self.C.decode_clip(arg)
+                elif cmd == "EJECT":
+                    why = self.eject_fail or udisks_eject()
+                    if why:
+                        self.send(self.C.encode("EJECT_FAIL", why))
 
     def send(self, data: bytes) -> None:
         self.tty.write(data)
@@ -807,6 +845,116 @@ def test_agent_clip(dev: Device) -> None:
         dev.on_event = None
 
 
+def test_agent_eject(dev: Device) -> None:
+    """ローカルへ戻る前のリモートでの取り出し（EJECT → 偽スクリプトが udisks で取り出す → EVENT_MEDIA）。"""
+    print("[agent eject before local]")
+    st = dev.ping()
+    ports = glob.glob(CDC_ID_GLOB)
+    if st.usb_mode != P.USB_KM_MSC_CDC or len(ports) != 1 or msc_disk() is None:
+        check("usb mode cdc + disk", False, "USB 構成が cdc ではない・ストレージが見えない")
+        return
+    from remkm import agent as A
+    from remkm.clipboard import ClipShare
+    notes: list[str] = []
+    A.notify = lambda msg: (notes.append(msg), print(f"  note  {msg}"))
+
+    def wait_for(cond, timeout=10.0):
+        end = time.time() + timeout
+        while time.time() < end:
+            if cond():
+                return True
+            time.sleep(0.05)
+        return cond()
+
+    def settle(f, timeout=60.0):
+        return wait_for(lambda: not f.busy and f.target is None, timeout)
+
+    def to_remote(ag):
+        ag.storage.request(True)
+        # リモート（この PC のカーネル）がメディアを認識してから取り出す
+        return settle(ag.storage) and dev.ping().media_owner == 1 and wait_for(lambda: msc_size() > 0)
+
+    dev.media(False)
+    store = sync.DeviceStore(dev)
+    marker0 = store.read_marker()
+    name = "e2e-eject.txt"
+    script = None
+    with tempfile.TemporaryDirectory() as d:
+        ag = A.Agent(A.parse_args(["--sync-dir", d, "-v"]))
+        ag.dev = dev
+        ag.storage = A.StorageFollower(ag, d)
+        ag.clip = ClipShare("manual", MemBoard(), lambda: ag.dev, A.notify, on_eject_fail=ag.on_eject_fail)
+        dev.on_event = ag.on_device_event
+        try:
+            ag.storage.request(False)
+            settle(ag.storage)
+            # スクリプトなし: 今までどおり ESP32 側で local にする
+            ok = to_remote(ag)
+            ag.storage.request(False)
+            check("no script: forced local", ok and settle(ag.storage) and dev.ping().media_owner == 0
+                  and ag.storage.last_eject == "skip", str(ag.storage.last_eject))
+            script = FakeScript(ports[0])
+            ag.clip.connected(dev.ping().cdc_dtr)
+            check("script connected", wait_for(lambda: ag.clip.session.connected))
+            with open(os.path.join(d, name), "wb") as f:
+                f.write(b"before eject")
+            ok = to_remote(ag)
+            ag.storage.request(False)
+            ok = ok and settle(ag.storage)
+            check("eject: EJECT → udisks → local", ok and script.got("EJECT") == [""]
+                  and ag.storage.last_eject == "ok" and dev.ping().media_owner == 0, str(ag.storage.last_eject))
+            check("eject: remote sees no media", wait_for(lambda: msc_size() == 0))
+            check("eject: synced", dev.fs_read(name) == b"before eject")
+            # 取り出せない（ファイルを開いている）: リモートに見せたまま、同期しない
+            ok = to_remote(ag)
+            with open(os.path.join(d, name), "wb") as f:
+                f.write(b"after fail")
+            script.eject_fail = "file is open"
+            notes.clear()
+            ag.storage.request(False)
+            ok = ok and settle(ag.storage)
+            check("EJECT_FAIL: stays remote", ok and ag.storage.last_eject == "fail" and ag.storage.held
+                  and dev.ping().media_owner == 1 and msc_size() > 0, str(ag.storage.last_eject))
+            check("EJECT_FAIL: notified", any("file is open" in n for n in notes), str(notes))
+            ag.storage.request(True)
+            check("EJECT_FAIL: back to remote untouched", settle(ag.storage) and not ag.storage.held
+                  and dev.ping().media_owner == 1)
+            ag.storage.request(False)  # まだ開いている
+            settle(ag.storage)
+            script.eject_fail = None  # 閉じてから切り替え直す
+            ag.storage.request(True)
+            settle(ag.storage)
+            ag.storage.request(False)
+            ok = settle(ag.storage)
+            check("retry after close: local + synced", ok and ag.storage.last_eject == "ok"
+                  and dev.ping().media_owner == 0 and dev.fs_read(name) == b"after fail", str(ag.storage.last_eject))
+            # 終了時（--on-exit local）も取り出してもらう
+            ok = to_remote(ag)
+            n0 = len(script.got("EJECT"))
+            ag.storage.finish("local")
+            check("on-exit local: ejected", ok and len(script.got("EJECT")) == n0 + 1
+                  and ag.storage.last_eject == "ok" and dev.ping().media_owner == 0, str(ag.storage.last_eject))
+        finally:
+            if script:
+                script.close()
+            ag.storage.stop()
+            ag.clip.stop()
+            dev.on_event = None
+            dev.media(False)
+            try:
+                dev.fs_delete(name)
+            except DeviceError:
+                pass
+            if marker0:
+                store.write_marker(marker0)
+            else:
+                try:
+                    dev.fs_delete(sync.MARKER)
+                except DeviceError:
+                    pass
+            dev.media(True)
+
+
 def test_link(dev: Device) -> None:
     """経路の応答時間と、BLE 使用時の UART 優先。"""
     print(f"[link: {dev.link}]")
@@ -877,6 +1025,7 @@ def main() -> int:
             test_agent_storage(dev)
             test_cdc(dev)
             test_agent_clip(dev)
+            test_agent_eject(dev)
             if st0.msc_enabled:
                 dev.media(bool(st0.media_owner))  # 試験前の media に戻す
             dev.release_all()

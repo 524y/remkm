@@ -164,7 +164,8 @@ def test_messages():
     assert s.feed(b"HELLO 1\n", 0) == [] and s.remote_ver == 1
     assert "版が違います" in notes(s.feed(b"HELLO 2\n", 0))[0]
     assert "版が違います" in notes(s.feed(b"HELLO\n", 0))[0]
-    assert "取り出せません" in notes(s.feed(b"EJECT_FAIL file is open\n", 0))[0]
+    assert s.feed(b"EJECT_FAIL file is open\n", 0) == [C.EjectFailed("file is open")]
+    assert s.feed(b"EJECT_FAIL\n", 0) == [C.EjectFailed("理由不明")]
     # 切断で GET・読みかけの行を捨てる
     s.pull(0)
     s.feed(C.encode_clip("x")[:-1], 0)
@@ -290,3 +291,10 @@ def test_clipshare_auto():
         assert dev.written == b""
     finally:
         cs.stop()
+
+
+def test_eject():
+    s = C.ClipSession("manual")
+    assert s.eject() == []  # スクリプトが接続していなければ送らない
+    s.open()
+    assert sends(s.eject()) == b"EJECT\n"
