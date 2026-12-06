@@ -19,7 +19,7 @@ static const char *TAG = "remkm";
 
 #define LINK_BAUD 4000000
 #define DISK_BYTES (4 * 1024 * 1024)
-#define FW_VERSION "0.10.0"
+#define FW_VERSION "0.10.1"
 
 static usb_mode_t s_usb_mode;
 

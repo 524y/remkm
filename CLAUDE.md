@@ -87,6 +87,8 @@ cd host && ../.venv/bin/python -m remkm.cli ping
   4A12 は HID を 1 インターフェース（Boot キーボード＋Report ID）にまとめて IN を 4 個に収めている
 - esp_tinyusb の文字列ディスクリプタは 8 個まで（超えると `tinyusb_driver_install` が失敗し USB が出てこない）。
   4A12 は絶対ポインタ用の 6 番を CDC の名前に使っている
+- TinyUSB の `tud_cdc_n_read` は USB タスク以外から呼ばない（`usbd_defer_func` で USB タスクに回す）。読んだあと次の受信を
+  始めるので、USB タスクが ep_buf を FIFO へ写す前に DMA で上書きされ、64 バイトのパケットが消えて次が 2 回届く
 - 4A12 の CDC は Linux では `/dev/serial/by-id/usb-remkm_*-if02`（CH343 の `usb-1a86_*` と取り違えない）
 - esp_tinyusb の取り出し処理（`tud_msc_start_stop_cb`）は `auto_mount_off` だと何もしない。トップの `CMakeLists.txt` で
   リンク前に objcopy で弱いシンボルにし、`storage.c` の定義を使っている（TinyUSB 側に弱い既定実装があるので `--wrap` は効かない）

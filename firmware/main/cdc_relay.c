@@ -3,6 +3,7 @@
 
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "frame.h"
 #include "link.h"
@@ -10,6 +11,7 @@
 #include "tinyusb.h"
 #include "tinyusb_cdc_acm.h"
 #include "class/cdc/cdc_device.h"
+#include "device/usbd_pvt.h"
 
 static const char *TAG = "cdc";
 
@@ -18,6 +20,9 @@ static const char *TAG = "cdc";
 
 static TaskHandle_t s_task;
 static volatile bool s_enabled;
+static SemaphoreHandle_t s_read_done;
+static uint8_t s_rx_buf[FRAME_MAX_PAYLOAD];
+static uint32_t s_rx_len;
 
 bool cdc_relay_enabled(void) { return s_enabled; }
 
@@ -59,9 +64,18 @@ int cdc_relay_write(const uint8_t *data, size_t len)
     return ST_OK;
 }
 
+/* USB タスクで実行する。tud_cdc_n_read は FIFO から読んだあと次の受信（ep_buf への DMA）を始めるが、
+ * USB タスクは転送完了時に「使用中」を解除してから ep_buf を FIFO へ写すので、別タスクから呼ぶと
+ * その間に次の受信が始まり、写す前の 64 バイトが次のパケットで上書きされる（1 パケット消えて次が 2 回届く）。
+ * USB タスクの中で呼べば転送完了の処理と順番に並ぶ */
+static void read_in_usb_task(void *arg)
+{
+    s_rx_len = tud_cdc_n_read(CDC_ITF, s_rx_buf, sizeof(s_rx_buf));
+    xSemaphoreGive(s_read_done);
+}
+
 static void relay_task(void *arg)
 {
-    static uint8_t buf[FRAME_MAX_PAYLOAD];
     bool sent_dtr = false;
     for (;;) {
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(POLL_MS));
@@ -75,17 +89,19 @@ static void relay_task(void *arg)
         }
         /* 読んだ分だけ TinyUSB が次の受信を受け付ける。送り先が遅ければリモートには NAK で待ってもらう */
         while (tud_cdc_n_available(CDC_ITF)) {
-            uint32_t n = tud_cdc_n_read(CDC_ITF, buf, sizeof(buf));
-            if (n == 0) {
+            usbd_defer_func(read_in_usb_task, NULL, false);
+            xSemaphoreTake(s_read_done, portMAX_DELAY);
+            if (s_rx_len == 0) {
                 break;
             }
-            link_send(T_EVENT_CDC, 0, buf, n);
+            link_send(T_EVENT_CDC, 0, s_rx_buf, s_rx_len);
         }
     }
 }
 
 esp_err_t cdc_relay_start(void)
 {
+    s_read_done = xSemaphoreCreateBinary();
     xTaskCreate(relay_task, "cdc_relay", 4096, NULL, 5, &s_task);
     const tinyusb_config_cdcacm_t cfg = {
         .cdc_port = TINYUSB_CDC_ACM_0,
