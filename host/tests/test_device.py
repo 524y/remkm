@@ -15,7 +15,7 @@ class FakeSerial:
 
     files: dict[str, bytearray] = {}
     drop: set[int] = set()
-    proto = 8
+    proto = 9
     usb_mode = P.USB_KM_MSC_CDC
     cdc_open = True
     cdc_busy = 0  # この回数だけ CDC_WRITE に BUSY を返す
@@ -104,9 +104,15 @@ class FakeSerial:
         if ftype == P.BLE_PAIR:
             self.pair_req = p
             return b"\x00" + struct.pack("<IB", 123456, 60)
+        if ftype == P.BLE_UNPAIR:
+            self.unpair_req = p
+            return b"\x04" if p == bytes(6) else b"\x00"  # 00:00:00:00:00:00 は NOT_FOUND
         if ftype == P.BLE_STATUS:
-            return (b"\x00" + bytes([P.LINK_BLE, P.LINK_UART, 1, 1, 1, 1, 0]) + struct.pack("<HH", 517, 12)
-                    + bytes([0, 0x44, 0x1B, 0xF6, 0xD2, 0x4F, 0xCE]))
+            host = bytes([0x14, 0x5A, 0xFC, 0x2B, 0x03, 0x8C])
+            other = bytes([0xA0, 0xB1, 0xC2, 0xD3, 0xE4, 0xF5])
+            return (b"\x00" + bytes([P.LINK_BLE, P.LINK_UART, 1, 1, 1, 2, 0]) + struct.pack("<HH", 517, 12)
+                    + bytes([0, 0x44, 0x1B, 0xF6, 0xD2, 0x4F, 0xCE])
+                    + bytes([3]) + host + bytes([2]) + other + host)
         return b"\x02"
 
 
@@ -146,12 +152,12 @@ def test_compressed_roundtrip(dev, kind):
 
 
 def test_old_firmware_is_rejected(dev):
-    FakeSerial.proto = 7
+    FakeSerial.proto = 8
     try:
         with pytest.raises(D.DeviceError, match="古すぎ"):
             dev.ping()
     finally:
-        FakeSerial.proto = 8
+        FakeSerial.proto = 9
 
 
 def test_read_write_roundtrip_sizes(dev):
@@ -188,7 +194,7 @@ def test_gives_up_after_retries(dev):
 def test_ping_skips_unknown_trailing_fields(dev):
     st = dev.ping()
     assert (st.proto_ver, st.usb_mounted, st.usb_mode, st.msc_enabled, st.cdc_dtr, st.disk_kib, st.fw_ver) == \
-        (8, True, P.USB_KM_MSC_CDC, True, FakeSerial.cdc_open, 4096, "0.12.0")
+        (9, True, P.USB_KM_MSC_CDC, True, FakeSerial.cdc_open, 4096, "0.12.0")
 
 
 def test_parse_ping():
@@ -244,8 +250,30 @@ def test_ble_commands(dev):
     assert dev.ser.pair_req == b""
     b = dev.ble_status()
     assert (b.req_link, b.active_link, b.uart_active, b.connected, b.secure, b.bonds, b.pair_left) == \
-        (P.LINK_BLE, P.LINK_UART, True, True, True, 1, 0)
+        (P.LINK_BLE, P.LINK_UART, True, True, True, 2, 0)
     assert (b.mtu, b.conn_itvl_ms, b.address) == (517, 15.0, "44:1B:F6:D2:4F:CE")
+    assert (b.max_bonds, b.peer, b.bonded) == (3, "14:5A:FC:2B:03:8C", ["A0:B1:C2:D3:E4:F5", "14:5A:FC:2B:03:8C"])
+    dev.ble_unpair("a0:b1:c2:d3:e4:f5")
+    assert dev.ser.unpair_req == bytes([0xA0, 0xB1, 0xC2, 0xD3, 0xE4, 0xF5])
+    dev.ble_unpair()
+    assert dev.ser.unpair_req == b""
+    with pytest.raises(D.DeviceError) as ei:
+        dev.ble_unpair("00:00:00:00:00:00")
+    assert ei.value.status == P.ST_NOT_FOUND
+
+
+def test_ble_commands_refuse_old_firmware(dev):
+    """v8 までのファームは BLE_UNPAIR の相手を読まずに全部消す・BLE_PAIR で全部消すので、送る前に断る。"""
+    FakeSerial.proto = 8
+    dev.ser.unpair_req = dev.ser.pair_req = None
+    try:
+        with pytest.raises(D.DeviceError, match="古すぎ"):
+            dev.ble_unpair("a0:b1:c2:d3:e4:f5")
+        with pytest.raises(D.DeviceError, match="古すぎ"):
+            dev.ble_pair("14:5a:fc:2b:03:8c")
+    finally:
+        FakeSerial.proto = 9
+    assert dev.ser.unpair_req is None and dev.ser.pair_req is None
 
 
 def test_callback_exception_keeps_rx_running(dev, capsys):
@@ -306,6 +334,10 @@ def test_port_selection(monkeypatch):
     assert not D.is_ble_port("/dev/ttyACM0") and not D.is_ble_port(None)
     monkeypatch.setattr(D.glob, "glob", lambda pat: ["/dev/serial/by-id/usb-1a86_x"])
     assert D.default_port() == "/dev/serial/by-id/usb-1a86_x"  # UART 優先
+    monkeypatch.setattr(D.glob, "glob", lambda pat: ["/dev/serial/by-id/usb-1a86_y", "/dev/serial/by-id/usb-1a86_x"])
+    for f in (D.default_port, D.find_port):  # 複数あればどれか選ばない（別の ESP32 を操作しないように）
+        with pytest.raises(RuntimeError, match="--port"):
+            f()
     from remkm import ble
     monkeypatch.setattr(D.glob, "glob", lambda pat: [])
     monkeypatch.setattr(ble, "find_paired", lambda: ["44:1B:F6:D2:4F:CE"])

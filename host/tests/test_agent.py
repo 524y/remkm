@@ -16,7 +16,7 @@ from remkm.device import FsEntry
 class FakeDevice:
     """DeviceStore から使われる範囲の偽 ESP32。owner: 0=local, 1=remote。"""
 
-    proto_ver = 8
+    proto_ver = 9
 
     def __init__(self, files=None, owner=1, usb_mode=1):
         self.files = dict(files or {})

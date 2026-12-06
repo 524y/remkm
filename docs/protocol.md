@@ -1,9 +1,9 @@
-# remkm プロトコル v8
+# remkm プロトコル v9
 
 ローカル PC ⇔ ESP32-S3 の通信仕様。言語非依存。経路は UART0（CH343 経由）と BLE の 2 つで、
 どちらも同じフレーム（下記）のバイト列を流す。
 
-手元アプリ（host/remkm）が扱うのは v8（fw 0.12.0）以降。それより古いファームは PING の応答で「書き込み直してください」と出す。
+手元アプリ（host/remkm）が扱うのは v9（fw 0.13.0）以降。それより古いファームは PING の応答で「書き込み直してください」と出す。
 下の各所にある「v1〜v4 での違い」は記録として残している。
 
 ## 物理層（UART）
@@ -26,7 +26,11 @@
 - **ペアリング**: UART から `BLE_PAIR` を受けた後の 60 秒だけ受け付ける。ESP32 の IO 能力は DisplayOnly で、
   ホスト（KeyboardDisplay）が `BLE_PAIR` の応答で受け取ったパスキーを入力する（パスキー入力方式）。
   パスキーを使わない方式（Just Works 等）で結ばれたリンクは切断する。受付外は、ボンド済みでない相手との接続をすぐ切る
-- ボンドは 1 台だけ（`BLE_PAIR` で既存のボンドを消す）
+- **ボンドは 3 台まで**（手元 PC ごとに 1 つ。v9 から。v8 までは 1 台で、`BLE_PAIR` で既存のボンドを消していた）。
+  `BLE_PAIR` はボンドを 1 台足す。上限なら `NO_SPACE` で受付を始めない（古いボンドを黙って消さない）。
+  外すのは `BLE_UNPAIR`（相手を指定して 1 台ずつ、または全部）
+- 同時に接続できるのは 1 台。ペアリング受付中は、ボンド済みの相手の接続もすぐ切る（ペアリングする相手のために枠を空けておく）。
+  `BLE_PAIR` を受けたとき BLE で接続中の相手がいれば切断する
 - 接続後、ESP32 は接続間隔 7.5〜15 ms・監視タイムアウト 2 s を要求する
 - ホストは未応答の要求を最大 4 フレームにする（UART と同じ。ESP32 の受信バッファは 8 KiB）
 
@@ -77,8 +81,8 @@ body = type:u8  seq:u8  payload[0..1024]  crc16:u16le
 | 0x25 | FS_UTIME | mtime:u32, name:utf8（FAT の更新日時を設定。mtime は下記の FAT 日時） | RESP |
 | 0x26 | FS_WRITE_Z | offset:u32, rawlen:u16, name:utf8 の後に 0x00、zdata（raw deflate。伸長後 rawlen バイト、最大 8192）。offset=0 で新規作成・切り詰め | RESP |
 | 0x27 | FS_READ_Z | offset:u32, rawlen:u16（最大 8192）, name:utf8 | RESP + zread |
-| 0x30 | BLE_PAIR | [host_addr:u8[6]]（表記順。渡すとこの識別アドレス以外とのペアリングは取り消す）。**UART からのみ** | RESP + passkey:u32, window_s:u8 |
-| 0x31 | BLE_UNPAIR | なし。ボンドを消して BLE を切断する。**UART からのみ** | RESP |
+| 0x30 | BLE_PAIR | [host_addr:u8[6]]（表記順。渡すとこの識別アドレス以外とのペアリングは取り消す。ボンド済みならそのボンドを消してから受け付ける）。ボンドが上限なら `NO_SPACE`。**UART からのみ** | RESP + passkey:u32, window_s:u8 |
+| 0x31 | BLE_UNPAIR | [host_addr:u8[6]]（表記順）。渡すとその相手のボンドを消し、つながっていれば切断する（なければ `NOT_FOUND`）。省くとすべてのボンドを消して切断する。**UART からのみ** | RESP |
 | 0x32 | BLE_STATUS | なし | RESP + ble_status |
 | 0x40 | CDC_WRITE | data（最大 1024）。リモートの CDC へそのまま送る（v6） | RESP |
 
@@ -155,19 +159,23 @@ more:u8  { size:u32  mtime:u32  name_len:u8  name:utf8 }...
   BLE 経路と BLE_PAIR / BLE_UNPAIR / BLE_STATUS、status DENIED を追加（v5）、
   CDC（MSC_ENABLE の 2、CDC_WRITE / EVENT_CDC / EVENT_CDC_STATE、status NOT_OPEN、PING の usb_mode / cdc_dtr）を追加（v6）、
   PING の fw_ver に長さを付けて後ろに項目を足せる形に・受付先を切り替える要求を入力系と RELEASE_ALL に限定・
-  BLE からの BLE_PAIR / BLE_UNPAIR は常に DENIED（v7）
+  BLE からの BLE_PAIR / BLE_UNPAIR は常に DENIED（v7）、
+  BLE のボンドを 3 台に・BLE_PAIR の NO_SPACE・BLE_UNPAIR の相手指定・BLE_STATUS のボンドの一覧（v9）
 
 ### BLE_STATUS 応答 data
 
 ```
 req_link:u8  active_link:u8  uart_active:u8  connected:u8  secure:u8  bonds:u8  pair_left_s:u8
 mtu:u16  conn_itvl:u16  addr_type:u8  addr:u8[6]
+max_bonds:u8  peer:u8[6]  n:u8  bonded:u8[6]*n        ← v9 から
 ```
 
 - `req_link` / `active_link`: 0=UART, 1=BLE。`req_link` はこの要求が届いた経路
 - `uart_active`: UART 優先の期間中（BLE からの操作は BUSY）
 - `secure`: 暗号化・認証・ボンド済み。`conn_itvl` は 1.25 ms 単位（未接続なら mtu, conn_itvl は 0）
 - `addr`: ESP32 の BLE アドレス（表記順）
+- `max_bonds`: ボンドできる手元 PC の数。`peer`: 接続中の相手の識別アドレス（未接続なら全 0）。
+  `bonded`: ボンド済みの相手の識別アドレス（いずれも表記順）
 
 ### FS_READ_Z 応答 data
 

@@ -1,10 +1,10 @@
-"""remkm シリアルプロトコル v8（docs/protocol.md）のエンコード・デコード。"""
+"""remkm シリアルプロトコル v9（docs/protocol.md）のエンコード・デコード。"""
 
 from __future__ import annotations
 
 import struct
 
-PROTO_VERSION = 8  # firmware/main/proto.h の PROTO_VERSION と同じ
+PROTO_VERSION = 9  # firmware/main/proto.h の PROTO_VERSION と同じ
 
 # host -> device
 KBD = 0x01
@@ -46,6 +46,8 @@ LINK_NAMES = {LINK_UART: "uart", LINK_BLE: "ble"}
 STATUS_NAMES = {0: "OK", 1: "ERR", 2: "BAD_REQUEST", 3: "BUSY", 4: "NOT_FOUND", 5: "NO_SPACE", 6: "DISABLED", 7: "DENIED",
                 8: "NOT_OPEN"}
 ST_BUSY = 3
+ST_NOT_FOUND = 4
+ST_NO_SPACE = 5
 ST_NOT_OPEN = 8
 
 # USB 構成（MSC_ENABLE の値）。上げる方向（off → on → cdc）にだけ変わる。USB_NONE は PING の usb_mode だけ（USB をまだ始めていない）

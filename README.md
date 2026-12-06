@@ -115,7 +115,7 @@ ESP32 が抜けても手元アプリは終了せず、つながり直すのを�
 
 ### BLE（無線）で使う
 
-COM 側を手元 PC につないだ状態で、一度だけペアリングする。
+COM 側を手元 PC につないだ状態で、手元 PC ごとに一度だけペアリングする。
 
 ```sh
 cd host && ../.venv/bin/python -m remkm.cli pair
@@ -126,11 +126,15 @@ ESP32 が紫に点滅してペアリングを受け付け、パスキーは COM 
 あとは COM 側を外せば、手元アプリは自動で BLE を使う（つなぐたびに COM を探し、あれば COM を優先）。
 ESP32 の電源はリモート PC の USB から取れる。BLE だけを使うなら `--port ble`（複数あるときは `--port ble:AA:BB:...`）。
 
-- ペアリングは COM（有線）経由でしかできない。つながる手元 PC は 1 台だけ（別の PC で `pair` すると前の PC は使えなくなる）
+- ペアリングは COM（有線）経由でしかできない
+- 手元 PC は 3 台までペアリングしておける（上限なら `pair` が断るので、使わない PC を外す）。
+  同時につながるのは 1 台だけなので、手元アプリは使う PC でだけ動かす（ほかの PC の手元アプリはつながるのを待ち続ける）
+- 手元 PC を替えると、ストレージの同期は削除を反映しない和集合になり、それぞれの PC の `~/remkm-storage` の中身が混ざる
 - 遅延は往復約 30 ms、ファイル転送は約 60 KiB/s（COM より遅い）
-- 状態は `remkm.cli ble` で確かめられる
-- **ESP32 をなくしたら** `python -m remkm.cli unpair` を実行する。手元 PC のボンドを消すので、以後その ESP32 とはつながらない
-  （COM がつながっていれば ESP32 側のボンドも消す）
+- 状態とペアリング済みの PC は `remkm.cli ble` で確かめられる
+- 使わなくなった手元 PC は、その PC で `remkm.cli unpair` を実行して外す（COM がつながっていれば ESP32 側からも消す）。
+  その PC が手元にないときは、別の PC から COM 経由で `remkm.cli unpair ADDR`（ADDR はその PC の BLE アドレス）。
+  ESP32 を手放す・なくしたときも各 PC で `unpair` しておく（ESP32 に残る鍵は暗号化していないため）
 
 ## 状態 LED
 
@@ -188,7 +192,7 @@ LED の GPIO は既定 48（DevKitC-1 v1.1 は 38。`idf.py menuconfig` の remk
 ## CLI（`remkm.cli`）
 
 手元アプリを使わない確認・操作用。手元アプリと同時には動かさない（COM ポートを取り合ってフレームが壊れる）。
-`--port` は手元アプリと同じ（サブコマンドの前に書く）。
+`--port` は手元アプリと同じ（サブコマンドの前に書く）。ESP32 の COM を 2 台以上つないでいるときは `--port` が必要。
 
 ```sh
 python -m remkm.cli ping                  # 疎通確認（ファームの版・USB 構成・ストレージの状態など）
@@ -202,7 +206,9 @@ python -m remkm.cli media remote          # ストレージをリモートに見
 python -m remkm.cli focus remote [SEC]    # LED の操作先表示を確かめる（local / remote / none）
 python -m remkm.cli cdc cat               # リモートの仮想シリアルから読む（cdc send [TEXT] で送る）
 python -m remkm.cli log                   # ESP32 のログを表示（Ctrl+C まで）
-python -m remkm.cli pair                  # BLE ペアリング（COM 経由で）。unpair で解除、ble で状態
+python -m remkm.cli pair                  # この PC を BLE でペアリング（COM 経由で）
+python -m remkm.cli unpair [ADDR|--all]   # この PC のボンドを消す（ADDR で別の PC、--all で全部。後の 2 つは COM 経由）
+python -m remkm.cli ble                   # BLE の状態とペアリング済みの PC
 python -m remkm.cli reset                 # ESP32 をリセット（USB は止まり、次の接続で始め直す）
 ```
 

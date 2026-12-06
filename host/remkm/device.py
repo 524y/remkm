@@ -11,7 +11,7 @@ import sys
 import time
 import traceback
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import NamedTuple
 
 import serial
@@ -19,15 +19,22 @@ import serial
 from . import protocol as P
 
 DEFAULT_BAUD = 4_000_000
-MIN_PROTO = 8  # 扱うファームの下限（fw 0.12.0、USB は手元が始める）。それより古いものは書き込み直してもらう
+MIN_PROTO = 9  # 扱うファームの下限（fw 0.13.0、BLE のボンドが複数台）。それより古いものは書き込み直してもらう
 CH343_ID_GLOB = "/dev/serial/by-id/usb-1a86_*"
+
+
+def _only_port(ports: list[str]) -> str:
+    """CH343 が 1 つならそれ。複数なら、どれか分からないので選ばない（取り違えて別の ESP32 を操作しないように）。"""
+    if len(ports) > 1:
+        raise RuntimeError("ESP32 の COM ポートが複数つながっています。--port で指定してください: " + " ".join(ports))
+    return ports[0]
 
 
 def find_port() -> str:
     ports = sorted(glob.glob(CH343_ID_GLOB))
     if not ports:
         raise RuntimeError("CH343 のシリアルポートが見つかりません（/dev/serial/by-id/usb-1a86_*）")
-    return ports[0]
+    return _only_port(ports)
 
 
 def is_ble_port(port: str | None) -> bool:
@@ -38,7 +45,7 @@ def default_port() -> str:
     """UART（CH343）があればそれを、なければペアリング済みの BLE を使う（UART 優先）。"""
     ports = sorted(glob.glob(CH343_ID_GLOB))
     if ports:
-        return ports[0]
+        return _only_port(ports)
     from . import ble
     paired = ble.find_paired()
     if paired:
@@ -107,6 +114,11 @@ def parse_ping(d: bytes) -> Status:
     return Status(ver, bool(mounted), leds, mode, owner, kib, dtr, fw.decode(errors="replace"))
 
 
+def _addr_str(b: bytes) -> str:
+    """表記順の 6 バイト → AA:BB:CC:DD:EE:FF"""
+    return ":".join(f"{x:02X}" for x in b)
+
+
 class FsEntry(NamedTuple):
     name: str
     size: int
@@ -124,7 +136,10 @@ class BleStatus:
     pair_left: int     # ペアリング受付の残り秒数
     mtu: int
     conn_itvl_ms: float
-    address: str
+    address: str       # ESP32 の BLE アドレス
+    max_bonds: int = 0           # ボンドできる手元 PC の数（v9）
+    peer: str | None = None      # 接続中の手元 PC の識別アドレス
+    bonded: list[str] = field(default_factory=list)  # ボンド済みの手元 PC の識別アドレス
 
 
 class Device:
@@ -388,24 +403,33 @@ class Device:
 
     # --- BLE（v5 以降） --------------------------------------------------
     def ble_pair(self, host_addr: str | None = None) -> tuple[int, int]:
-        """ESP32 のボンドを消してペアリングを受け付けさせる（UART からのみ）。(パスキー, 受付秒数) を返す。
-        host_addr を渡すと、それ以外の相手とのペアリングは ESP32 が取り消す。"""
+        """ESP32 にペアリングを受け付けさせる（UART からのみ）。(パスキー, 受付秒数) を返す。
+        ボンドを 1 台足す（ほかのボンドは消さない）。host_addr を渡すと、それ以外の相手とのペアリングは ESP32 が取り消し、
+        host_addr がボンド済みならそのボンドを消してから受け付ける。ボンドが上限なら DeviceError（status ST_NO_SPACE）。"""
         from .ble import addr_bytes
+        self.ping()  # v8 までのファームはすべてのボンドを消してしまうので、版を確かめてから（古ければ DeviceError）
         d = self.request(P.BLE_PAIR, addr_bytes(host_addr) if host_addr else b"")
         passkey, window = struct.unpack("<IB", d[:5])
         return passkey, window
 
-    def ble_unpair(self) -> None:
-        """ESP32 のボンドを消して BLE を切断する（UART からのみ）。"""
-        self.request(P.BLE_UNPAIR)
+    def ble_unpair(self, host_addr: str | None = None) -> None:
+        """ESP32 から host_addr のボンドを消す（その PC とつながっていれば切断。UART からのみ）。
+        ボンドがなければ DeviceError（status ST_NOT_FOUND）。host_addr を省くとすべてのボンドを消す。"""
+        from .ble import addr_bytes
+        self.ping()  # v8 までのファームは host_addr を読まずにすべてのボンドを消すので、版を確かめてから
+        self.request(P.BLE_UNPAIR, addr_bytes(host_addr) if host_addr else b"")
 
     def ble_status(self) -> BleStatus:
         d = self.request(P.BLE_STATUS)
         req, active, uart_active, conn, secure, bonds, left = d[:7]
         mtu, itvl = struct.unpack("<HH", d[7:11])
-        addr = ":".join(f"{b:02X}" for b in d[12:18])
-        return BleStatus(req, active, bool(uart_active), bool(conn), bool(secure), bonds, left, mtu,
-                         itvl * 1.25, addr)
+        b = BleStatus(req, active, bool(uart_active), bool(conn), bool(secure), bonds, left, mtu,
+                      itvl * 1.25, _addr_str(d[12:18]))
+        if len(d) >= 26:  # v9: max_bonds:u8  peer:u8[6]  n:u8  bonded:u8[6]*n
+            b.max_bonds = d[18]
+            b.peer = _addr_str(d[19:25]) if any(d[19:25]) else None
+            b.bonded = [_addr_str(d[26 + 6 * i:32 + 6 * i]) for i in range(d[25]) if len(d) >= 32 + 6 * i]
+        return b
 
     # --- files (media owner = local のときのみ) -------------------------
     def fs_list(self) -> list[FsEntry]:

@@ -17,7 +17,7 @@ static const char *TAG = "remkm";
 
 #define LINK_BAUD 4000000
 #define DISK_BYTES (4 * 1024 * 1024)
-#define FW_VERSION "0.12.0"
+#define FW_VERSION "0.13.0"
 
 static void on_led(uint8_t leds) { link_send(T_EVENT_LED, 0, &leds, 1); }
 
@@ -251,8 +251,9 @@ static void cmd_fs_format(uint8_t seq, const uint8_t *p, size_t len) { link_resp
 static void cmd_ble_pair(uint8_t seq, const uint8_t *p, size_t len) /* [host_addr:u8[6]]（表記順）→ passkey:u32 window_s:u8 */
 {
     uint32_t pk;
-    if (ble_link_pair_start(len >= 6 ? p : NULL, &pk) != ESP_OK) {
-        link_resp(seq, ST_ERR, NULL, 0);
+    esp_err_t err = ble_link_pair_start(len >= 6 ? p : NULL, &pk);
+    if (err != ESP_OK) {
+        link_resp(seq, err == ESP_ERR_NO_MEM ? ST_NO_SPACE : ST_ERR, NULL, 0); /* NO_SPACE: ボンドが上限 */
         return;
     }
     memcpy(s_buf, &pk, 4);
@@ -260,10 +261,10 @@ static void cmd_ble_pair(uint8_t seq, const uint8_t *p, size_t len) /* [host_add
     link_resp(seq, ST_OK, s_buf, 5);
 }
 
-static void cmd_ble_unpair(uint8_t seq, const uint8_t *p, size_t len)
+static void cmd_ble_unpair(uint8_t seq, const uint8_t *p, size_t len) /* [host_addr:u8[6]]（表記順）。省略時はすべて */
 {
-    ble_link_unpair();
-    link_resp(seq, ST_OK, NULL, 0);
+    esp_err_t err = ble_link_unpair(len >= 6 ? p : NULL);
+    link_resp(seq, err == ESP_OK ? ST_OK : err == ESP_ERR_NOT_FOUND ? ST_NOT_FOUND : ST_ERR, NULL, 0);
 }
 
 static void cmd_ble_status(uint8_t seq, const uint8_t *p, size_t len)
@@ -281,7 +282,12 @@ static void cmd_ble_status(uint8_t seq, const uint8_t *p, size_t len)
     memcpy(&s_buf[9], &bs.conn_itvl, 2);
     s_buf[11] = bs.addr_type;
     memcpy(&s_buf[12], bs.addr, 6);
-    link_resp(seq, ST_OK, s_buf, 18);
+    /* v9 から: max_bonds:u8  peer:u8[6]  n:u8  bonded:u8[6]*n */
+    s_buf[18] = BLE_MAX_BONDS;
+    memcpy(&s_buf[19], bs.peer, 6);
+    s_buf[25] = bs.n_bonded;
+    memcpy(&s_buf[26], bs.bonded, 6 * bs.n_bonded);
+    link_resp(seq, ST_OK, s_buf, 26 + 6 * bs.n_bonded);
 }
 
 /* ホスト → デバイスのフレーム種別の表（docs/protocol.md）。種別を足すときはここに 1 行足す。

@@ -5,6 +5,8 @@
  * - 読み書きは LE Secure Connections で暗号化・認証（パスキー）・ボンド済みのリンクだけ
  * - ペアリングは UART から BLE_PAIR を受けた後の BLE_PAIR_WINDOW_S 秒だけ。それ以外は
  *   ボンド済みでない相手との接続をすぐ切る
+ * - ボンドは BLE_MAX_BONDS 台まで（手元 PC ごとに 1 つ）。上限なら BLE_PAIR を断り、古いボンドを黙って消さない。
+ *   同時に接続できるのは 1 台。受付中は、ペアリングする相手のために接続の枠を空けておく（ボンド済みの相手は切る）
  */
 #include "ble_link.h"
 
@@ -74,6 +76,46 @@ static bool peer_bonded(const ble_addr_t *a)
 static void addr_str(const uint8_t *le, char *out)
 {
     sprintf(out, "%02X:%02X:%02X:%02X:%02X:%02X", le[5], le[4], le[3], le[2], le[1], le[0]);
+}
+
+/* 表記順 ⇔ リトルエンディアン（どちらの向きも同じ） */
+static void addr_flip(const uint8_t *in, uint8_t *out)
+{
+    for (int i = 0; i < 6; i++) out[i] = in[5 - i];
+}
+
+/* 識別アドレス（リトルエンディアン）がボンド済みなら、型も含めて *out に入れる */
+static bool find_bonded(const uint8_t *le, ble_addr_t *out)
+{
+    ble_addr_t peers[BLE_MAX_BONDS];
+    int n = 0;
+    if (ble_store_util_bonded_peers(peers, &n, BLE_MAX_BONDS) != 0) {
+        return false;
+    }
+    for (int i = 0; i < n; i++) {
+        if (memcmp(peers[i].val, le, 6) == 0) {
+            *out = peers[i];
+            return true;
+        }
+    }
+    return false;
+}
+
+static int bond_count(void)
+{
+    int n = 0;
+    return ble_store_util_count(BLE_STORE_OBJ_TYPE_PEER_SEC, &n) == 0 ? n : 0;
+}
+
+/* 保存先が一杯のとき。NimBLE 既定（ble_store_util_status_rr）は最も古いボンドを消して空けるが、
+ * 黙ってほかの手元 PC を外さないよう、保存を断る（BLE_PAIR で先に上限を確かめているので、通常は起きない） */
+static int store_status(struct ble_store_status_event *ev, void *arg)
+{
+    if (ev->event_code == BLE_STORE_EVENT_OVERFLOW) {
+        ESP_LOGW(TAG, "bond store full (obj %d); not evicting", ev->overflow.obj_type);
+        return BLE_HS_ESTORE_CAP;
+    }
+    return 0;
 }
 
 /* --- GATT ------------------------------------------------------------ */
@@ -195,11 +237,16 @@ static int gap_event(struct ble_gap_event *ev, void *arg)
         }
         s_itvl = d.conn_itvl;
         addr_str(d.peer_id_addr.val, as);
-        if (peer_bonded(&d.peer_id_addr)) {
+        if (pair_open()) {
+            /* 受付中は、ペアリングする相手のために枠を空けておく（ほかの手元 PC の手元アプリが 3 秒ごとにつなぎに来る） */
+            if (peer_bonded(&d.peer_id_addr)) {
+                reject(s_conn, "pairing in progress (bonded peer)");
+            } else {
+                ESP_LOGI(TAG, "connected: %s (pairing)", as);
+            }
+        } else if (peer_bonded(&d.peer_id_addr)) {
             ESP_LOGI(TAG, "connected: %s (bonded)", as);
             ble_gap_security_initiate(s_conn); /* 保存した鍵で暗号化を始めてもらう */
-        } else if (pair_open()) {
-            ESP_LOGI(TAG, "connected: %s (pairing)", as);
         } else {
             reject(s_conn, "not bonded and not in pairing mode");
         }
@@ -276,6 +323,10 @@ static int gap_event(struct ble_gap_event *ev, void *arg)
             if (s_expect_set && memcmp(d.peer_id_addr.val, s_expect, 6) != 0) {
                 ble_store_util_delete_peer(&d.peer_id_addr);
                 reject(ev->enc_change.conn_handle, "unexpected peer address");
+                return 0;
+            }
+            if (!peer_bonded(&d.peer_id_addr)) { /* 保存できなかった（store_status が断った） */
+                reject(ev->enc_change.conn_handle, "bond not stored");
                 return 0;
             }
             pair_close();
@@ -370,14 +421,21 @@ void ble_link_send(const uint8_t *data, size_t n, bool droppable)
 
 esp_err_t ble_link_pair_start(const uint8_t *expect, uint32_t *passkey)
 {
-    uint16_t conn = s_conn;
-    if (conn != BLE_HS_CONN_HANDLE_NONE) {
-        ble_gap_terminate(conn, BLE_ERR_REM_USER_CONN_TERM);
-    }
-    ble_store_clear(); /* ボンドは 1 台だけ。古い相手はここで無効になる */
     s_expect_set = expect != NULL;
     if (expect) {
-        for (int i = 0; i < 6; i++) s_expect[i] = expect[5 - i];
+        addr_flip(expect, s_expect);
+        ble_addr_t a;
+        if (find_bonded(s_expect, &a)) { /* ペアリングし直し: その相手の古いボンドだけ消す */
+            ble_gap_unpair(&a);          /* つながっていれば切断もする */
+        }
+    }
+    if (bond_count() >= BLE_MAX_BONDS) {
+        ESP_LOGW(TAG, "pairing refused: %d bonds (max %d)", bond_count(), BLE_MAX_BONDS);
+        return ESP_ERR_NO_MEM;
+    }
+    uint16_t conn = s_conn;
+    if (conn != BLE_HS_CONN_HANDLE_NONE) { /* 接続は 1 つだけなので、ペアリングする相手のために空ける */
+        ble_gap_terminate(conn, BLE_ERR_REM_USER_CONN_TERM);
     }
     s_passkey = esp_random() % 1000000;
     *passkey = s_passkey;
@@ -387,8 +445,21 @@ esp_err_t ble_link_pair_start(const uint8_t *expect, uint32_t *passkey)
     return ESP_OK;
 }
 
-void ble_link_unpair(void)
+esp_err_t ble_link_unpair(const uint8_t *addr)
 {
+    if (addr) {
+        uint8_t le[6];
+        char as[18];
+        ble_addr_t a;
+        addr_flip(addr, le);
+        addr_str(le, as);
+        if (!find_bonded(le, &a)) {
+            return ESP_ERR_NOT_FOUND;
+        }
+        ble_gap_unpair(&a); /* ボンドを消し、その相手とつながっていれば切断する */
+        ESP_LOGI(TAG, "bond removed: %s", as);
+        return ESP_OK;
+    }
     pair_close();
     uint16_t conn = s_conn;
     if (conn != BLE_HS_CONN_HANDLE_NONE) {
@@ -396,16 +467,25 @@ void ble_link_unpair(void)
     }
     ble_store_clear();
     ESP_LOGI(TAG, "bonds cleared");
+    return ESP_OK;
 }
 
 void ble_link_get_status(ble_link_status_t *st)
 {
     memset(st, 0, sizeof(*st));
-    st->connected = s_conn != BLE_HS_CONN_HANDLE_NONE;
+    uint16_t conn = s_conn;
+    st->connected = conn != BLE_HS_CONN_HANDLE_NONE;
     st->secure = st->connected && s_secure;
+    st->bonds = bond_count();
+    struct ble_gap_conn_desc d;
+    if (st->connected && ble_gap_conn_find(conn, &d) == 0) {
+        addr_flip(d.peer_id_addr.val, st->peer);
+    }
+    ble_addr_t peers[BLE_MAX_BONDS];
     int n = 0;
-    if (ble_store_util_count(BLE_STORE_OBJ_TYPE_PEER_SEC, &n) == 0) {
-        st->bonds = n;
+    if (ble_store_util_bonded_peers(peers, &n, BLE_MAX_BONDS) == 0) {
+        st->n_bonded = n;
+        for (int i = 0; i < n; i++) addr_flip(peers[i].val, st->bonded[i]);
     }
     if (pair_open()) {
         st->pair_left_s = (s_pair_until - esp_timer_get_time()) / 1000000 + 1;
@@ -432,7 +512,7 @@ esp_err_t ble_link_start(void)
     }
     ble_hs_cfg.reset_cb = on_reset;
     ble_hs_cfg.sync_cb = on_sync;
-    ble_hs_cfg.store_status_cb = ble_store_util_status_rr;
+    ble_hs_cfg.store_status_cb = store_status;
     /* ESP32 がパスキーを「表示」（実際は UART でホストへ渡す）し、ホストが入力する */
     ble_hs_cfg.sm_io_cap = BLE_SM_IO_CAP_DISP_ONLY;
     ble_hs_cfg.sm_bonding = 1;

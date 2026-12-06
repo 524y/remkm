@@ -44,6 +44,8 @@ cd host && ../.venv/bin/python -m pytest -q tests/test_*.py
 # 実機 E2E（ネイティブ USB もこの PC に接続した状態で）。BLE は remkm.cli pair 済みで --port ble
 sg input -c ".venv/bin/python -I host/tests/e2e.py"
 sg input -c ".venv/bin/python -I host/tests/e2e.py --port ble"
+# ESP32 を 2 台つないでいるときは、ネイティブ USB もつないだ方の COM を --uart で（BLE は --port ble:ADDR）
+sg input -c ".venv/bin/python -I host/tests/e2e.py --uart /dev/serial/by-id/usb-1a86_..."
 
 # 手元アプリ / CLI
 cd host && sg input -c "../.venv/bin/python -m remkm.agent"
@@ -70,7 +72,10 @@ cd host && ../.venv/bin/python -m remkm.cli ping
   （`EJECT` には udisks の `Drive.Eject` でこの PC から本当に取り出す。`udisksctl power-off` は使わない）
 - BLE に関わる変更は E2E を UART と BLE の両方で回す
 - BLE のセキュリティ方針（変えるときはユーザーに確認）: ペアリングは UART 経由のみ・パスキーは UART で渡す・
-  ボンド 1 台・暗号化は BLE 任せ（フラッシュ暗号化はしない）。盗難時は手元 PC 側の unpair で失効させる
+  ボンドは手元 PC 3 台まで（上限なら断り、古いボンドを黙って消さない。fw 0.13.0 から。それまでは 1 台）・
+  暗号化は BLE 任せ（フラッシュ暗号化はしない）。盗難時は各手元 PC で unpair して失効させる。
+  盗まれた ESP32 の鍵でなりすまされても、偽物はリモート PC につながっていないので打った時点で気付ける
+  （漏れうるのは最初の数文字・切り替え時の同期・クリップボード程度）ため、ボンドを複数台にしてよいと判断した（2026-12-06）
 
 ## ハードウェア・環境の落とし穴
 
@@ -78,7 +83,8 @@ cd host && ../.venv/bin/python -m remkm.cli ping
 - **USB-OTG パッドはショートしない**（2 台の PC の VBUS が逆流する）
 - **CH343 の自動リセット**: EN = RTS∧¬DTR、IO0 = DTR∧¬RTS。ポートは DTR=1, RTS=1 のまま開く
   （pyserial で False にすると一瞬 EN が L になりリセットされる）。リセットは `remkm.cli reset`
-- ポート名は `/dev/serial/by-id/usb-1a86_*` を使う（ttyACM 番号は接続順で変わる）
+- ポート名は `/dev/serial/by-id/usb-1a86_*` を使う（ttyACM 番号は接続順で変わる）。CH343 が複数あると `--port` なしでは
+  動かない（`device._only_port`。取り違えて、fw 0.12.0 の別の台のボンドを全部消したことがある）
 - keyd が全キーボードを掴む環境では `/etc/keyd/*.conf` の `[ids]` に `-303a:4a10` `-303a:4a11` `-303a:4a12` を入れる
   （入れないとキーボード E2E ができず、手元アプリで入力ループになる）
 - Linux の `udisksctl power-off` は USB ポートごと切断する。リモート側は unmount / eject を使う

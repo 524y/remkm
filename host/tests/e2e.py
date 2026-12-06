@@ -30,7 +30,9 @@ from remkm import keymap  # noqa: E402
 from remkm import sync  # noqa: E402
 from remkm import winscript  # noqa: E402
 from remkm import protocol as P  # noqa: E402
-from remkm.device import CH343_ID_GLOB, Device, DeviceError, reset_device, wait_ready  # noqa: E402
+from remkm.device import CH343_ID_GLOB, Device, DeviceError, is_ble_port, reset_device, wait_ready  # noqa: E402
+
+UART: str | None = None  # COM（CH343）のポート。ESP32 を 2 台つないでいるときは --uart で選ぶ
 
 VID = 0x303A
 results: list[tuple[str, bool, str]] = []
@@ -1035,9 +1037,9 @@ def test_usb_modes() -> None:
     if not glob.glob(CH343_ID_GLOB):
         print("  (COM がないので省略)")
         return
-    reset_device()
+    reset_device(UART)
     time.sleep(1.5)
-    with Device() as dev:
+    with Device(UART) as dev:
         st = wait_ready(dev)
         check("reset: usb not started", st.usb_mode == P.USB_NONE and not st.usb_mounted, str(st))
         check("reset: nothing on USB", wait_pids(set(), 3) == set(), str(usb_pids()))
@@ -1072,11 +1074,20 @@ def test_link(dev: Device) -> None:
         rtts.append((time.perf_counter() - t0) * 1000)
     rtts.sort()
     print(f"  ping rtt: median {rtts[len(rtts) // 2]:.1f} ms, max {rtts[-1]:.1f} ms")
-    if dev.link != "ble":
-        return
     b = dev.ble_status()
+    print(f"  ble bonds {b.bonds}/{b.max_bonds}: {', '.join(b.bonded) or '-'}")
+    check("ble: ボンドの一覧（v9）", b.max_bonds == 3 and len(b.bonded) == b.bonds <= b.max_bonds, str(b))
+    if dev.link != "ble":
+        try:  # ボンドのない相手を外そうとすると NOT_FOUND（ほかのボンドは消えない）
+            dev.ble_unpair("02:00:00:00:00:01")
+            check("ble: ボンドのない相手の BLE_UNPAIR は NOT_FOUND", False)
+        except DeviceError as ex:
+            check("ble: ボンドのない相手の BLE_UNPAIR は NOT_FOUND", ex.status == P.ST_NOT_FOUND, str(ex))
+        check("ble: BLE_UNPAIR（相手指定）でほかのボンドは消えない", dev.ble_status().bonded == b.bonded)
+        return
     print(f"  mtu={b.mtu} interval={b.conn_itvl_ms:g}ms")
     check("ble: secure link", b.connected and b.secure and b.req_link == P.LINK_BLE)
+    check("ble: 接続中の相手がボンドの一覧にある", b.peer is not None and b.peer in b.bonded, str(b))
     try:
         dev.ble_pair()
         check("ble: BLE_PAIR は BLE から拒否", False)
@@ -1084,7 +1095,7 @@ def test_link(dev: Device) -> None:
         check("ble: BLE_PAIR は BLE から拒否", "DENIED" in str(ex), str(ex))  # v7 から UART 優先の BUSY より先
     if not glob.glob(CH343_ID_GLOB):
         return
-    with Device() as uart:  # UART でフレームを送ると、その後 3 秒は BLE からの操作を受け付けない
+    with Device(UART) as uart:  # UART でフレームを送ると、その後 3 秒は BLE からの操作を受け付けない
         uart.focus(P.FOCUS_NONE)
         time.sleep(0.1)
         try:
@@ -1101,8 +1112,12 @@ def test_link(dev: Device) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", help="シリアルポート / ble（省略時は COM 優先）")
+    ap.add_argument("--uart", help="COM（CH343）のポート（ESP32 を 2 台つないでいるときに、ネイティブ USB もつないだ方を選ぶ）")
     ap.add_argument("--no-reset", action="store_true", help="ESP32 をリセットしない（USB 構成の上げ方の試験を省く）")
     args = ap.parse_args()
+    global UART
+    UART = args.uart or (args.port if args.port and not is_ble_port(args.port) else None)
+    args.port = args.port or UART
     if not args.no_reset:
         test_usb_modes()
     with Device(args.port) as dev:  # USB をまだ始めていなければ cdc で始める

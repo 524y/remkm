@@ -14,9 +14,11 @@
   python -m remkm.cli focus local|remote|none [SEC]   # 基板 LED の表示確認（SEC 秒保持、既定 5）
   python -m remkm.cli log         # デバイスのログを表示し続ける
   python -m remkm.cli reset       # ESP32 をリセット（DTR パルス）
-  python -m remkm.cli pair        # BLE ペアリング（ESP32 を手元 PC に USB(COM) でつないだ状態で）
-  python -m remkm.cli unpair      # BLE のボンドを消す（手元 PC 側。COM がつながっていれば ESP32 側も）
-  python -m remkm.cli ble         # BLE の状態
+  python -m remkm.cli pair        # この PC を BLE でペアリング（ESP32 を手元 PC に USB(COM) でつないだ状態で）
+  python -m remkm.cli unpair      # この PC のボンドを消す（手元 PC 側。COM がつながっていれば ESP32 側も）
+  python -m remkm.cli unpair ADDR # ESP32 から別の手元 PC（BLE アドレス）のボンドを消す（COM 経由）
+  python -m remkm.cli unpair --all  # ESP32 のボンドをすべて消す（COM 経由）
+  python -m remkm.cli ble         # BLE の状態とボンド済みの手元 PC
   python -m remkm.cli --port ble ping   # BLE 経由で操作（--port 省略時は COM 優先、なければ BLE）
 """
 
@@ -63,9 +65,11 @@ def main(argv=None) -> int:
     p.add_argument("text", nargs="?", help="send: 送る文字列（省略時は標準入力）")
     sub.add_parser("log")
     sub.add_parser("reset")
-    sub.add_parser("pair", help="BLE ペアリング（COM 経由でパスキーを受け取り自動入力）")
-    sub.add_parser("unpair", help="BLE のボンドを消す")
-    sub.add_parser("ble", help="BLE の状態")
+    sub.add_parser("pair", help="この PC を BLE でペアリング（COM 経由でパスキーを受け取り自動入力）")
+    p = sub.add_parser("unpair", help="BLE のボンドを消す（省略時はこの PC のボンド）")
+    p.add_argument("host", nargs="?", help="ESP32 から外す手元 PC の BLE アドレス（COM 経由）")
+    p.add_argument("--all", action="store_true", help="ESP32 のボンドをすべて消す（COM 経由）")
+    sub.add_parser("ble", help="BLE の状態とボンド済みの手元 PC")
     a = ap.parse_args(argv)
 
     if a.cmd == "reset":
@@ -76,7 +80,7 @@ def main(argv=None) -> int:
     if a.cmd == "pair":
         return cmd_pair(a.port)
     if a.cmd == "unpair":
-        return cmd_unpair(a.port)
+        return cmd_unpair(a.port, a.host, a.all)
 
     if a.cmd == "cdc":
         return cmd_cdc(a)
@@ -151,8 +155,9 @@ def main(argv=None) -> int:
             b = dev.ble_status()
             print(f"via={P.LINK_NAMES.get(b.req_link)} active={P.LINK_NAMES.get(b.active_link)} "
                   f"uart_active={b.uart_active} address={b.address}")
-            print(f"connected={b.connected} secure={b.secure} bonds={b.bonds} pairing_left={b.pair_left}s"
+            print(f"connected={b.connected} secure={b.secure} bonds={b.bonds}/{b.max_bonds} pairing_left={b.pair_left}s"
                   + (f" mtu={b.mtu} interval={b.conn_itvl_ms:g}ms" if b.connected else ""))
+            print_bonds(b)
         elif a.cmd == "log":
             try:
                 while True:
@@ -200,36 +205,93 @@ def cmd_cdc(a) -> int:
     return 0
 
 
+def this_host() -> str | None:
+    """この PC の Bluetooth アダプタのアドレス（BlueZ がなければ None）。"""
+    from . import ble
+    try:
+        return ble.adapter_address()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def print_bonds(b, host: str | None = None) -> None:
+    """ESP32 にボンドしてある手元 PC の一覧。"""
+    host = host or this_host()
+    for a in b.bonded:
+        notes = (["この PC"] if a == host else []) + (["接続中"] if a == b.peer else [])
+        print(f"  bonded: {a}" + (f"（{'・'.join(notes)}）" if notes else ""))
+
+
 def cmd_pair(port: str | None) -> int:
     from . import ble
-    from .device import find_port, is_ble_port
+    from .device import DeviceError, find_port, is_ble_port
     if is_ble_port(port):
         print("pair は COM（有線）経由でだけ行えます", file=sys.stderr)
         return 1
     host = ble.adapter_address()
     with Device(port or find_port()) as dev:
-        addr = dev.ble_status().address
-        passkey, window = dev.ble_pair(host)
+        b = dev.ble_status()
+        addr = b.address
+        try:
+            passkey, window = dev.ble_pair(host)
+        except DeviceError as ex:
+            if ex.status != P.ST_NO_SPACE:
+                raise
+            print(f"ESP32 のボンドが上限（{b.max_bonds} 台）です。使わない手元 PC を "
+                  f"`remkm.cli unpair ADDR` で外してから、もう一度実行してください:", file=sys.stderr)
+            print_bonds(b, host)
+            return 1
     print(f"ESP32 {addr} がペアリング受付中（{window} 秒）。手元 PC {host} からパスキーで接続します…", file=sys.stderr)
     ble.pair(addr, passkey)
     print(f"ペアリングしました: {addr}", file=sys.stderr)
     return 0
 
 
-def cmd_unpair(port: str | None) -> int:
+def cmd_unpair(port: str | None, target: str | None, all_: bool) -> int:
+    """target も all_ もなければ、この PC のボンドを消す（手元 PC 側。COM がつながっていれば ESP32 側も）。
+    target（別の手元 PC のアドレス）か all_ なら、COM 経由で ESP32 側のボンドを消す。"""
     from . import ble
-    from .device import CH343_ID_GLOB, is_ble_port
+    from .device import CH343_ID_GLOB, DeviceError, is_ble_port
     import glob
-    for addr in ble.find_paired():
-        ble.remove(addr)
-        print(f"手元 PC のボンドを削除: {addr}", file=sys.stderr)
-    if not is_ble_port(port) and (port or glob.glob(CH343_ID_GLOB)):
+    com = not is_ble_port(port) and bool(port or glob.glob(CH343_ID_GLOB))
+    if target or all_:
+        if not com:
+            print("ESP32 側のボンドは COM（有線）経由でだけ消せます", file=sys.stderr)
+            return 1
+        target = ble.norm_addr(target) if target else None
         with Device(port) as dev:
-            dev.ble_unpair()
-        print("ESP32 のボンドを削除", file=sys.stderr)
-    else:
-        print("COM が見つからないので ESP32 側のボンドはそのまま（盗難時はこれで十分。手元 PC は再接続しない）",
-              file=sys.stderr)
+            esp = dev.ble_status().address
+            try:
+                dev.ble_unpair(target)
+            except DeviceError as ex:
+                if ex.status != P.ST_NOT_FOUND:
+                    raise
+                print(f"ESP32 {esp} に {target} のボンドはありません", file=sys.stderr)
+                return 1
+        print(f"ESP32 {esp} から" + (f" {target} の" if target else "すべての") + "ボンドを削除", file=sys.stderr)
+        if (all_ or target == this_host()) and ble.remove(esp):
+            print(f"この PC の {esp} のボンドを削除", file=sys.stderr)
+        return 0
+    if com:
+        host = ble.adapter_address()
+        with Device(port) as dev:
+            esp = dev.ble_status().address
+            try:
+                dev.ble_unpair(host)
+                print(f"ESP32 {esp} からこの PC（{host}）のボンドを削除", file=sys.stderr)
+            except DeviceError as ex:
+                if ex.status != P.ST_NOT_FOUND:
+                    raise
+                print(f"ESP32 {esp} にこの PC（{host}）のボンドはありません", file=sys.stderr)
+        if ble.remove(esp):
+            print(f"この PC の {esp} のボンドを削除", file=sys.stderr)
+        return 0
+    addrs = [ble.norm_addr(port[4:])] if port and port.startswith("ble:") else ble.find_paired()
+    for addr in addrs:
+        if ble.remove(addr):
+            print(f"この PC の {addr} のボンドを削除", file=sys.stderr)
+    print("COM が見つからないので ESP32 側のボンドはそのまま（この PC はもうつながらない。"
+          "ESP32 の空きを戻すには、ほかの PC から COM 経由で `unpair ADDR`）", file=sys.stderr)
     return 0
 
 
